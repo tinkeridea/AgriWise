@@ -48,6 +48,7 @@ class Settings:
     )
     gee_service_account: str = os.getenv("GEE_SERVICE_ACCOUNT", "").strip()
     gee_private_key_path: str = os.getenv("GEE_PRIVATE_KEY_PATH", "").strip()
+    gee_private_key_json: str = os.getenv("GEE_PRIVATE_KEY_JSON", "").strip()
     gee_project_id: str = os.getenv("GEE_PROJECT_ID", "").strip()
     llm_provider: str = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
     ollama_base_url: str = os.getenv(
@@ -90,6 +91,7 @@ def get_settings() -> Settings:
         ),
         gee_service_account=os.getenv("GEE_SERVICE_ACCOUNT", "").strip(),
         gee_private_key_path=os.getenv("GEE_PRIVATE_KEY_PATH", "").strip(),
+        gee_private_key_json=os.getenv("GEE_PRIVATE_KEY_JSON", "").strip(),
         gee_project_id=os.getenv("GEE_PROJECT_ID", "").strip(),
         llm_provider=os.getenv("LLM_PROVIDER", "ollama").strip().lower(),
         ollama_base_url=os.getenv(

@@ -8,10 +8,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.routers import observations as obs_router
 from app.satellite.earth_engine import (
     EarthEngineUnavailableError,
+    _build_ee_credentials,
     fetch_sentinel2_observations,
     get_earth_engine_status,
 )
@@ -66,6 +67,74 @@ def test_earth_engine_disabled_without_credentials() -> None:
             date(2026, 11, 1),
             settings=settings,
         )
+
+
+def test_earth_engine_json_and_path_credentials_validation(monkeypatch, tmp_path) -> None:
+    # 1. Malformed JSON must be rejected without leaking input
+    bad_json_settings = Settings(
+        gee_service_account="sa@example.iam.gserviceaccount.com",
+        gee_private_key_json="{not-valid-json-secret-123",
+        gee_project_id="my-gcp-project",
+    )
+    bad_status = get_earth_engine_status(bad_json_settings)
+    assert bad_status.enabled is False
+    assert bad_status.configured is False
+    assert "not valid JSON" in bad_status.reason
+    assert "secret-123" not in bad_status.reason
+
+    # 2. JSON missing required service-account fields must be rejected
+    incomplete_json_settings = Settings(
+        gee_service_account="sa@example.iam.gserviceaccount.com",
+        gee_private_key_json='{"type": "service_account"}',
+        gee_project_id="my-gcp-project",
+    )
+    incomplete_status = get_earth_engine_status(incomplete_json_settings)
+    assert incomplete_status.enabled is False
+    assert incomplete_status.configured is False
+    assert "missing required service-account fields" in incomplete_status.reason
+
+    # 3. Valid JSON via env var parses via get_settings() and uses key_data without contacting Google
+    valid_json = (
+        '{"type":"service_account","client_email":"sa@example.iam.gserviceaccount.com",'
+        '"private_key":"-----BEGIN PRIVATE KEY-----\\nDUMMY\\n-----END PRIVATE KEY-----\\n"}'
+    )
+    monkeypatch.setenv("GEE_PROJECT_ID", "medibridge-481722")
+    monkeypatch.setenv("GEE_SERVICE_ACCOUNT", "sa@example.iam.gserviceaccount.com")
+    monkeypatch.setenv("GEE_PRIVATE_KEY_JSON", valid_json)
+    monkeypatch.setenv("GEE_PRIVATE_KEY_PATH", "")
+    monkeypatch.setattr("app.satellite.earth_engine.importlib.util.find_spec", lambda _name: object())
+
+    cfg = get_settings()
+    ready_status = get_earth_engine_status(cfg)
+    assert ready_status.enabled is True
+    assert ready_status.configured is True
+    assert ready_status.status == "ready"
+
+    captured_calls: list[tuple] = []
+
+    class _FakeEE:
+        @staticmethod
+        def ServiceAccountCredentials(*args, **kwargs):
+            captured_calls.append((args, kwargs))
+            return ("creds", args, kwargs)
+
+    _build_ee_credentials(_FakeEE, cfg)
+    assert len(captured_calls) == 1
+    assert captured_calls[0][0] == ("sa@example.iam.gserviceaccount.com",)
+    assert captured_calls[0][1] == {"key_data": valid_json}
+
+    # 4. Local GEE_PRIVATE_KEY_PATH remains supported
+    key_file = tmp_path / "dummy-key.json"
+    key_file.write_text(valid_json, encoding="utf-8")
+    path_cfg = Settings(
+        gee_service_account="sa@example.iam.gserviceaccount.com",
+        gee_private_key_path=str(key_file),
+        gee_project_id="medibridge-481722",
+    )
+    assert get_earth_engine_status(path_cfg).enabled is True
+    _build_ee_credentials(_FakeEE, path_cfg)
+    assert captured_calls[1][0] == ("sa@example.iam.gserviceaccount.com", str(key_file))
+    assert captured_calls[1][1] == {}
 
 
 class _ObsFakeCursor:
