@@ -1,10 +1,12 @@
 """Satellite vegetation intelligence and NDVI observation endpoints."""
 
+from datetime import date, timedelta
 from typing import Literal
 from uuid import UUID
 
 import psycopg
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Body, HTTPException, Query, status
+from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.models import (
@@ -14,7 +16,11 @@ from app.models import (
     ObservationNDVICreate,
 )
 from app.satellite.demo_provider import seed_demo_observations
-from app.satellite.earth_engine import get_earth_engine_status
+from app.satellite.earth_engine import (
+    EarthEngineUnavailableError,
+    fetch_sentinel2_observations,
+    get_earth_engine_status,
+)
 from app.satellite.ndvi import (
     NDVI_SAFETY_DISCLAIMER,
     NDVIValidationError,
@@ -319,6 +325,148 @@ def create_calculated_ndvi_observation(
                 row = cur.fetchone()
                 conn.commit()
                 return _row_to_observation(row)
+    except HTTPException:
+        raise
+    except psycopg.Error as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error: {exc}",
+        ) from exc
+
+
+class ObservationFetchRequest(BaseModel):
+    farmer_id: UUID | None = None
+    start_date: date | None = None
+    end_date: date | None = None
+    max_cloud_pct: float = Field(default=20.0, ge=0.0, le=100.0)
+
+
+class ObservationFetchResponse(BaseModel):
+    field_id: UUID
+    status: Literal["fetched", "no_imagery"]
+    scenes_found: int
+    saved_count: int
+    acquisition_dates: list[date]
+    observations: list[FieldObservationResponse]
+
+
+@router.post(
+    "/api/fields/{field_id}/observations/fetch",
+    response_model=ObservationFetchResponse,
+)
+def fetch_and_persist_sentinel2_observations(
+    field_id: UUID,
+    payload: ObservationFetchRequest = Body(default_factory=ObservationFetchRequest),
+) -> ObservationFetchResponse:
+    """Fetch real Sentinel-2 NDVI observations via Earth Engine and persist them."""
+    settings = get_settings()
+    end_date = payload.end_date or date.today()
+    start_date = payload.start_date or (end_date - timedelta(days=30))
+    if start_date > end_date:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="start_date must be on or before end_date.",
+        )
+
+    try:
+        with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
+            with conn.cursor() as cur:
+                _verify_field_ownership(cur, field_id, payload.farmer_id)
+                cur.execute(
+                    "SELECT ST_AsGeoJSON(geom)::json FROM fields WHERE id = %s;",
+                    (str(field_id),),
+                )
+                geom_row = cur.fetchone()
+                boundary_geojson = geom_row[0] if geom_row else None
+
+            if (
+                not isinstance(boundary_geojson, dict)
+                or boundary_geojson.get("type") != "Polygon"
+                or not boundary_geojson.get("coordinates")
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Field does not have a valid Polygon geometry.",
+                )
+
+            try:
+                results = fetch_sentinel2_observations(
+                    boundary_geojson=boundary_geojson,
+                    start_date=start_date,
+                    end_date=end_date,
+                    max_cloud_pct=payload.max_cloud_pct,
+                    settings=settings,
+                )
+            except EarthEngineUnavailableError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(exc),
+                ) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Earth Engine retrieval failed: {exc}",
+                ) from exc
+
+            if not results:
+                return ObservationFetchResponse(
+                    field_id=field_id,
+                    status="no_imagery",
+                    scenes_found=0,
+                    saved_count=0,
+                    acquisition_dates=[],
+                    observations=[],
+                )
+
+            saved: list[FieldObservationResponse] = []
+            with conn.cursor() as cur:
+                for item in results:
+                    cur.execute(
+                        f"""
+                        INSERT INTO field_observations (
+                            field_id, observation_date, source,
+                            ndvi_avg, ndvi_min, ndvi_max,
+                            cloud_cover_pct, data_quality, is_demo,
+                            computation_method, notes
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, FALSE, %s, %s)
+                        ON CONFLICT (field_id, observation_date, source, is_demo)
+                        DO UPDATE SET
+                            ndvi_avg = EXCLUDED.ndvi_avg,
+                            ndvi_min = EXCLUDED.ndvi_min,
+                            ndvi_max = EXCLUDED.ndvi_max,
+                            cloud_cover_pct = EXCLUDED.cloud_cover_pct,
+                            data_quality = EXCLUDED.data_quality,
+                            computation_method = EXCLUDED.computation_method,
+                            notes = EXCLUDED.notes
+                        RETURNING {_OBS_COLUMNS};
+                        """,
+                        (
+                            str(field_id),
+                            item["observation_date"],
+                            item["source"],
+                            item["ndvi_avg"],
+                            item["ndvi_min"],
+                            item["ndvi_max"],
+                            item["cloud_cover_pct"],
+                            item["data_quality"],
+                            item["computation_method"],
+                            item["notes"],
+                        ),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        saved.append(_row_to_observation(row))
+                conn.commit()
+
+            return ObservationFetchResponse(
+                field_id=field_id,
+                status="fetched",
+                scenes_found=len(results),
+                saved_count=len(saved),
+                acquisition_dates=[obs.observation_date for obs in saved],
+                observations=saved,
+            )
     except HTTPException:
         raise
     except psycopg.Error as exc:

@@ -157,6 +157,9 @@ class _ObsFakeCursor:
         if "SELECT farmer_id, name FROM fields WHERE id = %s" in q:
             field = self.state["fields"].get(str(params[0]))
             self._result = (field["farmer_id"], field["name"]) if field else None
+        elif "SELECT ST_AsGeoJSON(geom)::json FROM fields WHERE id = %s" in q:
+            field = self.state["fields"].get(str(params[0]))
+            self._result = (field.get("geom"),) if field else None
         elif "FROM field_observations WHERE field_id = %s" in q:
             items = [
                 r for r in self.state["observations"] if str(r[1]) == str(params[0])
@@ -183,6 +186,35 @@ class _ObsFakeCursor:
                     params[8],
                     now,
                 )
+            elif "FALSE, %s, %s" in q:
+                row = (
+                    obs_id,
+                    params[0],
+                    params[1],
+                    params[2],
+                    params[3],
+                    params[4],
+                    params[5],
+                    params[6],
+                    params[7],
+                    False,
+                    params[8],
+                    params[9],
+                    now,
+                )
+                self.state["observations"] = [
+                    r
+                    for r in self.state["observations"]
+                    if not (
+                        str(r[1]) == str(params[0])
+                        and r[2] == params[1]
+                        and r[3] == params[2]
+                        and r[9] is False
+                    )
+                ]
+                self.state["observations"].append(row)
+                self._result = row
+                return
             else:
                 row = (
                     obs_id,
@@ -298,6 +330,116 @@ def test_observation_endpoints_demo_real_and_unavailable(monkeypatch) -> None:
     assert history_res.status_code == 200
     dates = [item["observation_date"] for item in history_res.json()]
     assert dates == sorted(dates)
+
+
+def test_fetch_sentinel2_observations_endpoint(monkeypatch) -> None:
+    farmer_id = uuid4()
+    field_id = uuid4()
+    state = {
+        "fields": {
+            str(field_id): {
+                "farmer_id": farmer_id,
+                "name": "North canal plot",
+                "geom": {
+                    "type": "Polygon",
+                    "coordinates": [
+                        [
+                            [76.99, 29.68],
+                            [77.00, 29.68],
+                            [77.00, 29.69],
+                            [76.99, 29.68],
+                        ]
+                    ],
+                },
+            }
+        },
+        "observations": [],
+    }
+    monkeypatch.setattr(
+        obs_router.psycopg,
+        "connect",
+        lambda *_args, **_kwargs: _ObsFakeConn(state),
+    )
+
+    client = TestClient(main.app)
+
+    # 1. Invalid date range -> 422
+    bad_dates = client.post(
+        f"/api/fields/{field_id}/observations/fetch",
+        json={"start_date": "2026-11-20", "end_date": "2026-11-10"},
+    )
+    assert bad_dates.status_code == 422
+
+    # 2. EarthEngineUnavailableError -> 503
+    def _raise_unavailable(*_args, **_kwargs):
+        raise obs_router.EarthEngineUnavailableError("GEE disabled")
+
+    monkeypatch.setattr(obs_router, "fetch_sentinel2_observations", _raise_unavailable)
+    unavail = client.post(f"/api/fields/{field_id}/observations/fetch", json={})
+    assert unavail.status_code == 503
+
+    # 3. No imagery -> 200 with status=no_imagery
+    monkeypatch.setattr(
+        obs_router, "fetch_sentinel2_observations", lambda *_args, **_kwargs: []
+    )
+    no_img = client.post(f"/api/fields/{field_id}/observations/fetch", json={})
+    assert no_img.status_code == 200
+    assert no_img.json()["status"] == "no_imagery"
+    assert no_img.json()["saved_count"] == 0
+
+    # 4. Valid mocked Earth Engine response -> persisted with is_demo=False
+    monkeypatch.setattr(
+        obs_router,
+        "fetch_sentinel2_observations",
+        lambda *_args, **_kwargs: [
+            {
+                "observation_date": date(2026, 11, 25),
+                "source": "Google Earth Engine (Sentinel-2 SR)",
+                "ndvi_avg": 0.6123,
+                "ndvi_min": None,
+                "ndvi_max": None,
+                "cloud_cover_pct": 4.5,
+                "data_quality": "Filtered Sentinel-2 SR",
+                "is_demo": False,
+                "computation_method": "calculated",
+                "notes": "Retrieved from COPERNICUS/S2_SR_HARMONIZED (mock-scene).",
+            }
+        ],
+    )
+    fetched = client.post(
+        f"/api/fields/{field_id}/observations/fetch",
+        json={"farmer_id": str(farmer_id)},
+    )
+    assert fetched.status_code == 200
+    body = fetched.json()
+    assert body["status"] == "fetched"
+    assert body["scenes_found"] == 1
+    assert body["saved_count"] == 1
+    assert body["acquisition_dates"] == ["2026-11-25"]
+    assert body["observations"][0]["is_demo"] is False
+    assert body["observations"][0]["ndvi_avg"] == 0.6123
+    assert len(state["observations"]) == 1
+    assert state["observations"][0][9] is False
+
+    # 5. Ownership mismatch -> 403
+    forbidden = client.post(
+        f"/api/fields/{field_id}/observations/fetch",
+        json={"farmer_id": str(uuid4())},
+    )
+    assert forbidden.status_code == 403
+
+    # 6. Invalid field geometry -> 422
+    bad_geom_field_id = uuid4()
+    state["fields"][str(bad_geom_field_id)] = {
+        "farmer_id": farmer_id,
+        "name": "Invalid Geom Plot",
+        "geom": {"type": "Point", "coordinates": [76.99, 29.68]},
+    }
+    bad_geom = client.post(
+        f"/api/fields/{bad_geom_field_id}/observations/fetch",
+        json={"farmer_id": str(farmer_id)},
+    )
+    assert bad_geom.status_code == 422
 
     # 6. Calculated NDVI rejects invalid (zero denominator) input
     bad_ndvi = client.post(
