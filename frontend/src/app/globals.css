@@ -1,0 +1,311 @@
+@import "leaflet/dist/leaflet.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  background-color: #e9e6db;
+  background-image:
+    radial-gradient(ellipse 68% 48% at 10% 8%, rgba(185, 206, 179, 0.55), transparent 65%),
+    radial-gradient(ellipse 62% 52% at 92% 16%, rgba(214, 203, 174, 0.55), transparent 65%),
+    radial-gradient(ellipse 75% 55% at 50% 96%, rgba(163, 191, 159, 0.42), transparent 65%),
+    linear-gradient(170deg, #ede9dd 0%, #e4eadf 48%, #ece6d7 100%);
+  background-attachment: fixed;
+  color: #143120;
+  font-family:
+    system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Noto Sans Devanagari", "Helvetica Neue", Arial, sans-serif;
+}
+
+/* Subtle organic grain texture overlay */
+.agri-grain-overlay {
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
+}
+
+/* Distinct Editorial Surface Personalities */
+.agri-surface-ivory {
+  background: linear-gradient(
+    165deg,
+    rgba(249, 246, 238, 0.96) 0%,
+    rgba(241, 236, 222, 0.92) 100%
+  );
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(203, 192, 166, 0.72);
+  box-shadow:
+    0 2px 6px rgba(20, 49, 32, 0.04),
+    0 18px 40px -18px rgba(20, 49, 32, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  transition:
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 260ms ease;
+}
+
+.agri-surface-sage {
+  background: linear-gradient(
+    155deg,
+    rgba(232, 240, 230, 0.95) 0%,
+    rgba(216, 229, 214, 0.92) 100%
+  );
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(165, 190, 163, 0.7);
+  box-shadow:
+    0 2px 6px rgba(20, 49, 32, 0.05),
+    0 18px 40px -18px rgba(20, 49, 32, 0.13),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  transition:
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 260ms ease;
+}
+
+.agri-surface-forest {
+  background:
+    radial-gradient(circle at 85% 15%, rgba(163, 230, 53, 0.16), transparent 45%),
+    linear-gradient(150deg, #0f2418 0%, #163623 55%, #1e472f 100%);
+  border: 1px solid rgba(64, 114, 83, 0.6);
+  box-shadow:
+    0 18px 42px -16px rgba(11, 30, 19, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  transition:
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.agri-glass-card {
+  background: linear-gradient(
+    165deg,
+    rgba(249, 246, 238, 0.95) 0%,
+    rgba(239, 235, 222, 0.92) 100%
+  );
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(203, 192, 166, 0.72);
+  box-shadow:
+    0 2px 6px rgba(20, 49, 32, 0.04),
+    0 18px 40px -18px rgba(20, 49, 32, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  transition:
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 260ms ease;
+}
+
+.agri-card-hover:hover,
+.agri-glass-card-hover:hover {
+  transform: translateY(-2px);
+  border-color: rgba(132, 204, 22, 0.55);
+  box-shadow:
+    0 6px 14px rgba(15, 36, 24, 0.07),
+    0 22px 44px -14px rgba(20, 49, 32, 0.16);
+}
+
+.agri-earth-inset {
+  background: linear-gradient(
+    180deg,
+    rgba(246, 243, 234, 0.95) 0%,
+    rgba(236, 230, 214, 0.9) 100%
+  );
+  border: 1px solid rgba(203, 192, 166, 0.78);
+}
+
+.agri-sage-inset {
+  background: linear-gradient(
+    180deg,
+    rgba(237, 242, 236, 0.96) 0%,
+    rgba(221, 231, 220, 0.92) 100%
+  );
+  border: 1px solid rgba(165, 190, 163, 0.7);
+}
+
+.agri-hero-surface {
+  background:
+    radial-gradient(circle at 78% 18%, rgba(163, 230, 53, 0.24), transparent 42%),
+    radial-gradient(circle at 18% 85%, rgba(56, 118, 80, 0.55), transparent 52%),
+    linear-gradient(138deg, #0b1e13 0%, #143120 45%, #1f4b32 100%);
+  background-size: 135% 135%;
+  animation: agriHeroShift 20s ease-in-out infinite alternate;
+  box-shadow:
+    0 26px 55px -20px rgba(11, 30, 19, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+/* Keyframes */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes agriHeroShift {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 100% 50%;
+  }
+}
+
+@keyframes agriParticleFloat {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.35;
+  }
+  50% {
+    transform: translate3d(8px, -16px, 0) scale(1.15);
+    opacity: 0.7;
+  }
+}
+
+@keyframes agriMapScan {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.65;
+  }
+  85% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translateY(320%);
+    opacity: 0;
+  }
+}
+
+@keyframes agriPolygonFlow {
+  to {
+    stroke-dashoffset: -36;
+  }
+}
+
+@keyframes agriMicRipple {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(1.78);
+    opacity: 0;
+  }
+}
+
+@keyframes agriWaveBar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes agriBarGrow {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.agri-card-enter {
+  animation: fadeSlideUp 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.agri-stagger-1 {
+  animation: fadeSlideUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) 60ms both;
+}
+
+.agri-stagger-2 {
+  animation: fadeSlideUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+.agri-stagger-3 {
+  animation: fadeSlideUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) 180ms both;
+}
+
+.agri-stagger-4 {
+  animation: fadeSlideUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) 240ms both;
+}
+
+.agri-particle {
+  animation: agriParticleFloat 12s ease-in-out infinite;
+}
+
+.agri-particle-delay {
+  animation: agriParticleFloat 16s ease-in-out 3s infinite;
+}
+
+.agri-map-scan-beam {
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(132, 204, 22, 0.24) 50%,
+    rgba(163, 230, 53, 0.45) 52%,
+    transparent 100%
+  );
+  animation: agriMapScan 5.5s ease-in-out infinite;
+}
+
+.agri-animated-polygon {
+  stroke-dasharray: 10 8;
+  animation: agriPolygonFlow 3.2s linear infinite;
+}
+
+.agri-mic-ring-1 {
+  animation: agriMicRipple 1.9s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
+}
+
+.agri-mic-ring-2 {
+  animation: agriMicRipple 1.9s cubic-bezier(0.2, 0.7, 0.3, 1) 0.75s infinite;
+}
+
+.agri-wave-bar {
+  transform-origin: bottom;
+  animation: agriWaveBar 0.85s ease-in-out infinite;
+}
+
+.agri-ndvi-bar-fill {
+  transform-origin: left;
+  animation: agriBarGrow 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agri-hero-surface,
+  .agri-card-enter,
+  .agri-stagger-1,
+  .agri-stagger-2,
+  .agri-stagger-3,
+  .agri-stagger-4,
+  .agri-particle,
+  .agri-particle-delay,
+  .agri-map-scan-beam,
+  .agri-animated-polygon,
+  .agri-mic-ring-1,
+  .agri-mic-ring-2,
+  .agri-wave-bar,
+  .agri-ndvi-bar-fill {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .agri-card-hover:hover,
+  .agri-glass-card-hover:hover {
+    transform: none;
+  }
+}

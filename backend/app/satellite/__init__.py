@@ -1,0 +1,1 @@
+"""Satellite vegetation intelligence package."""
