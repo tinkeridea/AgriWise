@@ -6,6 +6,7 @@ import {
   AssistantUnavailableError,
   getAssistantStatus,
   queryAssistant,
+  transcribeVoiceAudio,
   type AssistantQueryResponse,
   type AssistantStatusResponse,
   type FarmerProfile,
@@ -36,6 +37,7 @@ type VoiceFlowState =
   | "idle"
   | "requesting_permission"
   | "listening"
+  | "transcribing"
   | "processing"
   | "success"
   | "error";
@@ -129,9 +131,13 @@ export default function VoiceAssistantSection({
     context?: GroundedContextSummary;
   } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
 
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
   const baseTranscriptRef = useRef<string>("");
   const sessionFinalRef = useRef<string>("");
   const sessionInterimRef = useRef<string>("");
@@ -149,7 +155,11 @@ export default function VoiceAssistantSection({
 
   useEffect(() => {
     setMounted(true);
-    setSttSupported(getSpeechRecognitionCtor() !== null);
+    const hasMediaRecorder =
+      typeof window !== "undefined" &&
+      typeof MediaRecorder !== "undefined" &&
+      Boolean(navigator.mediaDevices?.getUserMedia);
+    setSttSupported(getSpeechRecognitionCtor() !== null || hasMediaRecorder);
     setTtsSupported(
       typeof window !== "undefined" && "speechSynthesis" in window
     );
@@ -264,11 +274,93 @@ export default function VoiceAssistantSection({
     };
   }, [cleanupRecognition, stopSpeaking]);
 
+  const canUseGeminiTranscribe =
+    Boolean(assistantStatus?.speech.gemini_transcribe_enabled) &&
+    typeof window !== "undefined" &&
+    typeof MediaRecorder !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getUserMedia);
+
+  function stopMediaStream() {
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+  }
+
+  async function startGeminiRecording() {
+    setFlowState("requesting_permission");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (event: BlobEvent) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        stopMediaStream();
+        setFlowState("error");
+        setErrorMessage("Audio recording failed. Please retry or type your question.");
+      };
+
+      recorder.onstop = async () => {
+        const mimeType = recorder.mimeType || "audio/webm";
+        const audioBlob = new Blob(audioChunksRef.current, { type: mimeType });
+        audioChunksRef.current = [];
+        stopMediaStream();
+
+        if (audioBlob.size === 0) {
+          setFlowState("error");
+          setErrorMessage("No audio was captured. Please tap the mic and speak again.");
+          return;
+        }
+
+        setFlowState("transcribing");
+        setErrorMessage(null);
+        try {
+          const result = await transcribeVoiceAudio(audioBlob, language);
+          setTranscript(result.transcript);
+          setDetectedLanguage(result.detected_language);
+          sessionCommittedRef.current = true;
+          await submitQuestionText(result.transcript);
+        } catch (err) {
+          setFlowState("error");
+          setErrorMessage(
+            err instanceof Error
+              ? `${err.message} You can retry or edit your question below.`
+              : "Gemini transcription failed. Please retry or type your question."
+          );
+        }
+      };
+
+      recorder.start();
+      setFlowState("listening");
+    } catch {
+      stopMediaStream();
+      setFlowState("error");
+      setErrorMessage(
+        "Microphone access is blocked or unavailable. Allow microphone permission or type your question below."
+      );
+    }
+  }
+
   async function startListening() {
     setErrorMessage(null);
     setUnavailableInfo(null);
+    setDetectedLanguage(null);
     stopSpeaking();
     cleanupRecognition(true);
+
+    if (canUseGeminiTranscribe) {
+      await startGeminiRecording();
+      return;
+    }
 
     const SpeechCtor = getSpeechRecognitionCtor();
     if (!SpeechCtor) {
@@ -362,6 +454,13 @@ export default function VoiceAssistantSection({
 
   function stopListening() {
     userStoppedRef.current = true;
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== "inactive"
+    ) {
+      mediaRecorderRef.current.stop();
+      return;
+    }
     commitSessionTranscript();
     try {
       recognitionRef.current?.stop();
@@ -376,24 +475,9 @@ export default function VoiceAssistantSection({
     startListening();
   }
 
-  async function handleSubmitQuestion(e?: React.FormEvent) {
-    if (e) e.preventDefault();
+  async function submitQuestionText(rawQuestion: string) {
     if (!activeFarmer) return;
-
-    if (flowState === "listening") {
-      stopListening();
-    }
-
-    const cleanQuestion = (
-      sessionCommittedRef.current
-        ? transcript
-        : finalizeSessionTranscript(
-            baseTranscriptRef.current,
-            sessionFinalRef.current,
-            sessionInterimRef.current
-          ) || transcript
-    ).trim();
-
+    const cleanQuestion = rawQuestion.trim();
     if (!cleanQuestion) {
       setFlowState("error");
       setErrorMessage("Speak or enter a question before submitting.");
@@ -437,6 +521,27 @@ export default function VoiceAssistantSection({
     }
   }
 
+  async function handleSubmitQuestion(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    if (!activeFarmer) return;
+
+    if (flowState === "listening") {
+      stopListening();
+    }
+
+    const cleanQuestion = (
+      sessionCommittedRef.current
+        ? transcript
+        : finalizeSessionTranscript(
+            baseTranscriptRef.current,
+            sessionFinalRef.current,
+            sessionInterimRef.current
+          ) || transcript
+    ).trim();
+
+    await submitQuestionText(cleanQuestion);
+  }
+
   const displayedTranscript =
     flowState === "listening"
       ? finalizeSessionTranscript(
@@ -450,25 +555,33 @@ export default function VoiceAssistantSection({
     flowState === "requesting_permission"
       ? "Checking microphone permission..."
       : flowState === "listening"
-        ? "I'm listening..."
-        : flowState === "processing"
-          ? "Understanding your question..."
-          : isSpeaking
-            ? "AgriWise is responding..."
-            : flowState === "error" && (errorMessage || unavailableInfo)
-              ? "Something needs attention"
-              : "Tap the microphone to ask AgriWise";
+        ? canUseGeminiTranscribe
+          ? "Recording audio..."
+          : "I'm listening..."
+        : flowState === "transcribing"
+          ? "Transcribing with Gemini 3.5..."
+          : flowState === "processing"
+            ? "Understanding your question..."
+            : isSpeaking
+              ? "AgriWise is responding..."
+              : flowState === "error" && (errorMessage || unavailableInfo)
+                ? "Something needs attention"
+                : "Tap the microphone to ask AgriWise";
 
   const voiceStageSubtitle =
     flowState === "listening"
-      ? `Listening in ${language} (${activeRecognitionLocale}). Tap Stop when you finish speaking.`
-      : flowState === "processing"
-        ? `Checking ${selectedField ? selectedField.name : "your farm"} observations...`
-        : isSpeaking
-          ? "Reading your field update aloud. Tap Stop Speech anytime."
-          : selectedField
-            ? `Active field: ${selectedField.name} (${selectedField.crop_name}) · ${language} (${activeRecognitionLocale})`
-            : `Language: ${language} (${activeRecognitionLocale})`;
+      ? canUseGeminiTranscribe
+        ? `Recording in ${language}. Tap Stop when you finish speaking to transcribe with Gemini 3.5.`
+        : `Listening in ${language} (${activeRecognitionLocale}). Tap Stop when you finish speaking.`
+      : flowState === "transcribing"
+        ? "Converting speech to Hindi/Hinglish text via Gemini 3.5 Transcribe..."
+        : flowState === "processing"
+          ? `Checking ${selectedField ? selectedField.name : "your farm"} observations...`
+          : isSpeaking
+            ? "Reading your field update aloud. Tap Stop Speech anytime."
+            : selectedField
+              ? `Active field: ${selectedField.name} (${selectedField.crop_name}) · ${language} (${activeRecognitionLocale})`
+              : `Language: ${language} (${activeRecognitionLocale})`;
 
   const assistantContent = (
     <div
@@ -633,11 +746,13 @@ export default function VoiceAssistantSection({
                   : "rounded-full border border-warm-200 bg-warm-100 px-3 py-1 text-forest-800"
               }
             >
-              {assistantStatus?.speech.stt_enabled
-                ? "Cloud Speech Ready"
-                : sttSupported
-                  ? `Browser Mic (${activeRecognitionLocale})`
-                  : "Typing Mode (Browser Mic Unsupported)"}
+              {assistantStatus?.speech.gemini_transcribe_enabled
+                ? "Gemini 3.5 Transcribe Ready"
+                : assistantStatus?.speech.stt_enabled
+                  ? "Cloud Speech Ready"
+                  : sttSupported
+                    ? `Browser Mic (${activeRecognitionLocale})`
+                    : "Typing Mode (Browser Mic Unsupported)"}
             </span>
           </div>
 
@@ -741,7 +856,11 @@ export default function VoiceAssistantSection({
 
             <button
               type="button"
-              disabled={!activeFarmer || flowState === "processing"}
+              disabled={
+                !activeFarmer ||
+                flowState === "processing" ||
+                flowState === "transcribing"
+              }
               onClick={
                 flowState === "listening" ? stopListening : startListening
               }
@@ -753,7 +872,7 @@ export default function VoiceAssistantSection({
               className={`relative z-10 flex h-24 w-24 items-center justify-center rounded-full shadow-2xl transition duration-200 focus:outline-none focus:ring-4 focus:ring-limeaccent-400/50 sm:h-28 sm:w-28 ${
                 flowState === "listening"
                   ? "scale-105 bg-red-500 text-white hover:bg-red-600"
-                  : flowState === "processing"
+                  : flowState === "processing" || flowState === "transcribing"
                     ? "bg-forest-700 text-limeaccent-400"
                     : "bg-gradient-to-br from-limeaccent-400 to-limeaccent-500 text-forest-950 hover:scale-105"
               } disabled:opacity-60`}
@@ -767,7 +886,7 @@ export default function VoiceAssistantSection({
                 >
                   <rect x="6" y="6" width="12" height="12" rx="2" />
                 </svg>
-              ) : flowState === "processing" ? (
+              ) : flowState === "processing" || flowState === "transcribing" ? (
                 <span className="h-8 w-8 animate-spin rounded-full border-[3px] border-limeaccent-400 border-t-transparent" />
               ) : (
                 <svg

@@ -1,6 +1,10 @@
 """Separated speech-to-text and text-to-speech service interfaces."""
 
+import base64
 import importlib.util
+import json
+import urllib.error
+import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -187,3 +191,152 @@ class GoogleCloudSpeechService(SpeechToTextService, TextToSpeechService):
             input=synthesis_input, voice=voice, audio_config=audio_config
         )
         return bytes(response.audio_content)
+
+
+GEMINI_TRANSCRIBE_VOCABULARY = (
+    "AgriWise",
+    "NDVI",
+    "Sentinel-2",
+    "satellite",
+    "irrigation",
+    "soil moisture",
+    "crop health",
+    "wheat",
+    "rice",
+    "paddy",
+    "mustard",
+)
+
+
+@dataclass(frozen=True)
+class GeminiTranscriptionResult:
+    """Structured transcription output from Gemini speech transcription."""
+
+    transcript: str
+    detected_language: str | None = None
+    provider: str = "gemini"
+    model: str = "gemini-3.5-transcribe"
+
+
+class GeminiTranscribeService:
+    """Transient speech transcription via Gemini API (never logs or stores audio/keys)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-3.5-transcribe",
+        timeout: float = 30.0,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self.model = model.strip() or "gemini-3.5-transcribe"
+        self.timeout = timeout
+
+    def is_available(self) -> bool:
+        return bool(self.api_key)
+
+    def _build_instruction(self, language_hint: str) -> str:
+        vocab = ", ".join(GEMINI_TRANSCRIBE_VOCABULARY)
+        return (
+            "Transcribe the farmer's spoken audio accurately. "
+            f"Preferred/expected language context: {language_hint}. "
+            "Support Hindi, Hinglish (code-mixed Hindi and English), and English naturally. "
+            "Preserve natural English agricultural and technical terms as spoken instead of translating them into Hindi. "
+            f"Pay special attention to domain vocabulary: {vocab}. "
+            "Output only the spoken transcript text."
+        )
+
+    def transcribe(
+        self,
+        audio_bytes: bytes,
+        mime_type: str = "audio/webm",
+        language_hint: str = "Hinglish",
+    ) -> GeminiTranscriptionResult:
+        if not self.is_available():
+            raise SpeechServiceUnavailableError(
+                "GEMINI_API_KEY is not configured for Gemini transcription."
+            )
+        if not audio_bytes:
+            raise ValueError("Audio payload cannot be empty.")
+
+        clean_mime = (mime_type or "audio/webm").split(";")[0].strip() or "audio/webm"
+        encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent"
+        )
+        # gemini-3.5-transcribe rejects systemInstruction and JSON responseMimeType,
+        # so pass transcription instructions + vocabulary inline in contents.
+        payload = json.dumps(
+            {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": self._build_instruction(language_hint)},
+                            {
+                                "inlineData": {
+                                    "mimeType": clean_mime,
+                                    "data": encoded_audio,
+                                }
+                            },
+                        ],
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.0,
+                },
+            }
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(
+                f"Gemini transcription failed with HTTP {exc.code}."
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise RuntimeError("Gemini transcription request failed.") from exc
+
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Gemini transcription returned no candidates.")
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        raw_text = "".join(str(part.get("text", "")) for part in parts).strip()
+        if not raw_text:
+            raise ValueError(
+                "No speech was detected in the recording. Please speak clearly and try again."
+            )
+
+        transcript = raw_text
+        detected_language: str | None = language_hint
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict):
+                transcript = str(parsed.get("transcript", "")).strip()
+                lang_val = parsed.get("detected_language")
+                if lang_val:
+                    detected_language = str(lang_val).strip()
+        except ValueError:
+            pass
+
+        if not transcript:
+            raise ValueError(
+                "No speech was detected in the recording. Please speak clearly and try again."
+            )
+
+        return GeminiTranscriptionResult(
+            transcript=transcript,
+            detected_language=detected_language,
+            provider="gemini",
+            model=self.model,
+        )

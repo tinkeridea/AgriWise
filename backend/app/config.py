@@ -68,6 +68,10 @@ class Settings:
     )
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    gemini_transcribe_model: str = (
+        os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe").strip()
+        or "gemini-3.5-transcribe"
+    )
     google_application_credentials: str = os.getenv(
         "GOOGLE_APPLICATION_CREDENTIALS", ""
     ).strip()
@@ -111,6 +115,10 @@ def get_settings() -> Settings:
         ),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
+        gemini_transcribe_model=(
+            os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe").strip()
+            or "gemini-3.5-transcribe"
+        ),
         google_application_credentials=os.getenv(
             "GOOGLE_APPLICATION_CREDENTIALS", ""
         ).strip(),

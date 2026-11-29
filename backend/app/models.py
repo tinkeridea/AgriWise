@@ -221,6 +221,29 @@ class FieldObservationsListResponse(BaseModel):
     safety_disclaimer: str
 
 
+class FieldIntelligenceReportResponse(BaseModel):
+    field_id: UUID
+    field_name: str
+    data_mode: Literal["real", "demo", "unavailable"]
+    is_demo: bool
+    sufficient_data: bool
+    valid_real_observations_count: int
+    valid_demo_observations_count: int
+    total_observations_count: int
+    latest_ndvi: float | None = None
+    previous_ndvi: float | None = None
+    ndvi_change_abs: float | None = None
+    ndvi_change_pct: float | None = None
+    latest_observation_date: date | None = None
+    previous_observation_date: date | None = None
+    source: str | None = None
+    computation_method: Literal["demo_seed", "calculated"] | None = None
+    cloud_cover_pct: float | None = None
+    interpretation: str
+    safety_disclaimer: str
+    observations_used: list[FieldObservationResponse]
+
+
 class LLMProviderStatusResponse(BaseModel):
     provider: str
     model: str
@@ -241,6 +264,15 @@ class SpeechProviderStatusResponse(BaseModel):
     tts_fallback: str
     credentials_configured: bool
     reason: str
+    gemini_transcribe_enabled: bool = False
+    gemini_transcribe_model: str = "gemini-3.5-transcribe"
+
+
+class VoiceTranscribeResponse(BaseModel):
+    transcript: str
+    detected_language: str | None = None
+    provider: str = "gemini"
+    model: str = "gemini-3.5-transcribe"
 
 
 class AssistantStatusResponse(BaseModel):

@@ -67,6 +67,38 @@ export interface FieldObservationsResponse {
   safety_disclaimer: string;
 }
 
+export interface ObservationFetchResponse {
+  field_id: string;
+  status: "fetched" | "no_imagery";
+  scenes_found: number;
+  saved_count: number;
+  acquisition_dates: string[];
+  observations: FieldObservation[];
+}
+
+export interface FieldIntelligenceReport {
+  field_id: string;
+  field_name: string;
+  data_mode: "real" | "demo" | "unavailable";
+  is_demo: boolean;
+  sufficient_data: boolean;
+  valid_real_observations_count: number;
+  valid_demo_observations_count: number;
+  total_observations_count: number;
+  latest_ndvi: number | null;
+  previous_ndvi: number | null;
+  ndvi_change_abs: number | null;
+  ndvi_change_pct: number | null;
+  latest_observation_date: string | null;
+  previous_observation_date: string | null;
+  source: string | null;
+  computation_method: "demo_seed" | "calculated" | null;
+  cloud_cover_pct: number | null;
+  interpretation: string;
+  safety_disclaimer: string;
+  observations_used: FieldObservation[];
+}
+
 export interface LLMProviderStatus {
   provider: string;
   model: string;
@@ -87,6 +119,15 @@ export interface SpeechProviderStatus {
   tts_fallback: string;
   credentials_configured: boolean;
   reason: string;
+  gemini_transcribe_enabled?: boolean;
+  gemini_transcribe_model?: string;
+}
+
+export interface VoiceTranscribeResponse {
+  transcript: string;
+  detected_language: string | null;
+  provider: string;
+  model: string;
 }
 
 export interface AssistantStatusResponse {
@@ -293,11 +334,59 @@ export async function getFieldObservations(
   return parseResponse<FieldObservationsResponse>(res);
 }
 
+export async function getFieldIntelligenceReport(
+  fieldId: string,
+  farmerId: string
+): Promise<FieldIntelligenceReport> {
+  const res = await fetch(
+    `${API_URL}/api/fields/${fieldId}/report?farmer_id=${encodeURIComponent(farmerId)}`,
+    { cache: "no-store" }
+  );
+  return parseResponse<FieldIntelligenceReport>(res);
+}
+
+export async function fetchFieldSatelliteObservations(
+  fieldId: string,
+  farmerId: string,
+  options?: {
+    startDate?: string;
+    endDate?: string;
+    maxCloudPct?: number;
+  }
+): Promise<ObservationFetchResponse> {
+  const res = await fetch(`${API_URL}/api/fields/${fieldId}/observations/fetch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      farmer_id: farmerId,
+      ...(options?.startDate ? { start_date: options.startDate } : {}),
+      ...(options?.endDate ? { end_date: options.endDate } : {}),
+      max_cloud_pct: options?.maxCloudPct ?? 20,
+    }),
+  });
+  return parseResponse<ObservationFetchResponse>(res);
+}
+
 export async function getAssistantStatus(): Promise<AssistantStatusResponse> {
   const res = await fetch(`${API_URL}/api/assistant/status`, {
     cache: "no-store",
   });
   return parseResponse<AssistantStatusResponse>(res);
+}
+
+export async function transcribeVoiceAudio(
+  audioBlob: Blob,
+  language: PreferredLanguage
+): Promise<VoiceTranscribeResponse> {
+  const formData = new FormData();
+  formData.append("audio", audioBlob, "recording.webm");
+  formData.append("language", language);
+
+  const res = await fetch(`${API_URL}/api/voice/transcribe`, {
+    method: "POST",
+    body: formData,
+  });
+  return parseResponse<VoiceTranscribeResponse>(res);
 }
 
 export async function queryAssistant(payload: {

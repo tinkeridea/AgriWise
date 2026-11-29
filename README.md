@@ -70,3 +70,11 @@ npm run build
 ## Demo Mode
 
 By default, `DEMO_MODE=true` and `NEXT_PUBLIC_DEMO_MODE=true` are enabled so the dashboard renders a clearly labelled **DEMO MODE ACTIVE** banner and sample farm parcels without any external API keys or live sensor/satellite connections.
+
+## Optional External Integrations
+
+AgriWise starts cleanly without external API keys. The following integrations activate only when configured in `.env`:
+
+- **Google Earth Engine (`GEE_SERVICE_ACCOUNT`, `GEE_PRIVATE_KEY_JSON` or `GEE_PRIVATE_KEY_PATH`, `GEE_PROJECT_ID`)**: Enables real Sentinel-2 NDVI retrieval via `POST /api/fields/{field_id}/observations/fetch`.
+- **Ollama (`OLLAMA_BASE_URL`, `OLLAMA_MODEL=qwen3.5:4b`)**: Enables local agricultural Q&A via `POST /api/assistant/query`. When Ollama is not running, the assistant returns `503` with grounded field context rather than fabricating answers.
+- **Gemini (`GEMINI_API_KEY`, `GEMINI_TRANSCRIBE_MODEL=gemini-3.5-transcribe`)**: Enables Hindi/Hinglish voice transcription via `POST /api/voice/transcribe`. When unconfigured, the frontend falls back to browser `SpeechRecognition` where supported.

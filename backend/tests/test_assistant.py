@@ -371,3 +371,200 @@ def test_ollama_provider_configurable_timeouts_and_timeout_handling(monkeypatch)
 
     with _pytest.raises(LLMUnavailableError, match="timed out"):
         provider.generate("system", "user")
+
+
+def test_gemini_transcribe_endpoint_mocked_and_unavailable(monkeypatch) -> None:
+    client = TestClient(main.app)
+
+    # 1. Missing GEMINI_API_KEY -> 503
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    unavail = client.post(
+        "/api/voice/transcribe",
+        files={"audio": ("sample.webm", b"fake-audio-bytes", "audio/webm")},
+        data={"language": "Hinglish"},
+    )
+    assert unavail.status_code == 503
+
+    # 2. Empty audio -> 422
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key-do-not-log")
+    empty = client.post(
+        "/api/voice/transcribe",
+        files={"audio": ("empty.webm", b"", "audio/webm")},
+        data={"language": "Hinglish"},
+    )
+    assert empty.status_code == 422
+
+    # 3. Mocked Gemini 3.5 Transcribe response
+    captured: dict = {}
+
+    class _FakeGeminiResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            import json as _json
+
+            return _json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": _json.dumps(
+                                            {
+                                                "transcript": "Mere wheat field ka NDVI aur soil moisture kaisa hai?",
+                                                "detected_language": "Hinglish",
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=None):
+        import json as _json
+
+        captured["url"] = req.full_url
+        captured["headers"] = dict(req.header_items())
+        captured["payload"] = _json.loads(req.data.decode("utf-8"))
+        captured["timeout"] = timeout
+        return _FakeGeminiResp()
+
+    monkeypatch.setattr("app.assistant.speech.urllib.request.urlopen", _fake_urlopen)
+
+    res = client.post(
+        "/api/voice/transcribe",
+        files={"audio": ("voice.webm", b"RIFF-fake-audio", "audio/webm")},
+        data={"language": "Hinglish"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["transcript"] == "Mere wheat field ka NDVI aur soil moisture kaisa hai?"
+    assert body["detected_language"] == "Hinglish"
+    assert body["provider"] == "gemini"
+    assert body["model"] == "gemini-3.5-transcribe"
+    assert "gemini-3.5-transcribe:generateContent" in captured["url"]
+    assert "test-fake-key-do-not-log" not in captured["url"]
+    # Regression checks: gemini-3.5-transcribe rejects systemInstruction and JSON responseMimeType
+    assert "systemInstruction" not in captured["payload"]
+    assert "responseMimeType" not in captured["payload"].get("generationConfig", {})
+    sys_text = captured["payload"]["contents"][0]["parts"][0]["text"]
+    for term in ("AgriWise", "NDVI", "Sentinel-2", "irrigation", "soil moisture", "wheat", "paddy", "mustard"):
+        assert term in sys_text
+
+    # 4. Silent/no-speech candidate (no content.parts) -> 422
+    class _SilentGeminiResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            import json as _json
+
+            return _json.dumps(
+                {"candidates": [{"finishReason": "STOP", "index": 0}]}
+            ).encode("utf-8")
+
+    monkeypatch.setattr(
+        "app.assistant.speech.urllib.request.urlopen",
+        lambda *_args, **_kwargs: _SilentGeminiResp(),
+    )
+    silent_res = client.post(
+        "/api/voice/transcribe",
+        files={"audio": ("silent.webm", b"RIFF-silent-audio", "audio/webm")},
+        data={"language": "Hinglish"},
+    )
+    assert silent_res.status_code == 422
+
+
+def test_assistant_prefers_real_observations_over_demo_in_grounded_context(
+    monkeypatch,
+) -> None:
+    from datetime import date, datetime, timezone
+
+    state, farmer_id, _other, field_id = _make_state()
+    now = datetime.now(timezone.utc)
+    state["observations"] = [
+        (
+            uuid4(),
+            field_id,
+            date(2026, 11, 25),
+            "DEMO DATA — Simulated Sentinel-2",
+            0.58,
+            0.47,
+            0.67,
+            9.2,
+            "Good (Demo)",
+            True,
+            "demo_seed",
+            "Demo row",
+            now,
+        ),
+        (
+            uuid4(),
+            field_id,
+            date(2026, 11, 24),
+            "Google Earth Engine (Sentinel-2 SR)",
+            0.1881,
+            None,
+            None,
+            0.0005,
+            "Filtered Sentinel-2 SR",
+            False,
+            "calculated",
+            "Real Sentinel-2 row 1",
+            now,
+        ),
+        (
+            uuid4(),
+            field_id,
+            date(2026, 11, 11),
+            "Google Earth Engine (Sentinel-2 SR)",
+            0.1976,
+            None,
+            None,
+            0.0002,
+            "Filtered Sentinel-2 SR",
+            False,
+            "calculated",
+            "Real Sentinel-2 row 2",
+            now,
+        ),
+    ]
+    fake_connect = lambda *_args, **_kwargs: _FakeAssistantConn(state)
+    monkeypatch.setattr(assistant_router.psycopg, "connect", fake_connect)
+    monkeypatch.setattr(obs_router.psycopg, "connect", fake_connect)
+
+    stub_llm = _StubAvailableProvider()
+    monkeypatch.setattr(
+        assistant_router,
+        "get_all_llm_statuses",
+        lambda _cfg: (stub_llm, stub_llm.get_status(), stub_llm.get_status()),
+    )
+
+    client = TestClient(main.app)
+    res = client.post(
+        "/api/assistant/query",
+        json={
+            "farmer_id": str(farmer_id),
+            "field_id": str(field_id),
+            "question": "Mere khet ka latest satellite update batao.",
+            "language": "Hinglish",
+        },
+    )
+    assert res.status_code == 200
+    ctx = res.json()["grounded_context"]
+    assert ctx["latest_observation"]["observation_date"] == "2026-11-24"
+    assert ctx["latest_observation"]["is_demo"] is False
+    assert ctx["previous_observation"]["observation_date"] == "2026-11-11"
+    assert ctx["previous_observation"]["is_demo"] is False
+    assert ctx["ndvi_change_delta"] == round(0.1881 - 0.1976, 4)

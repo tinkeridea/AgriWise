@@ -1,5 +1,9 @@
-CREATE EXTENSION IF NOT EXISTS postgis;
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis') THEN
+        CREATE EXTENSION postgis;
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS farmers (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

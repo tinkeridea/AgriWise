@@ -4,7 +4,7 @@ import base64
 import binascii
 import logging
 
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.responses import JSONResponse
 import psycopg
 
@@ -16,6 +16,7 @@ from app.assistant.llm_provider import (
     get_all_llm_statuses,
 )
 from app.assistant.speech import (
+    GeminiTranscribeService,
     GoogleCloudSpeechService,
     SpeechServiceUnavailableError,
 )
@@ -30,17 +31,84 @@ from app.models import (
     SpeechProviderStatusResponse,
     SpeechSynthesizeRequest,
     SpeechTranscribeRequest,
+    VoiceTranscribeResponse,
 )
 from app.satellite.ndvi import NDVI_SAFETY_DISCLAIMER
 
 router = APIRouter(tags=["assistant"])
 
 
+def _build_speech_status_response(settings) -> SpeechProviderStatusResponse:
+    speech_status = GoogleCloudSpeechService(settings).get_status()
+    return SpeechProviderStatusResponse(
+        **speech_status.to_dict(),
+        gemini_transcribe_enabled=bool(settings.gemini_api_key),
+        gemini_transcribe_model=settings.gemini_transcribe_model,
+    )
+
+
 @router.get("/api/speech/status", response_model=SpeechProviderStatusResponse)
 def get_speech_status() -> SpeechProviderStatusResponse:
     """Report Google Cloud Speech-to-Text and Text-to-Speech configuration state."""
-    speech_service = GoogleCloudSpeechService(get_settings())
-    return SpeechProviderStatusResponse(**speech_service.get_status().to_dict())
+    return _build_speech_status_response(get_settings())
+
+
+@router.post("/api/voice/transcribe", response_model=VoiceTranscribeResponse)
+async def transcribe_voice_with_gemini(
+    audio: UploadFile = File(...),
+    language: PreferredLanguage = Form(default="Hinglish"),
+) -> VoiceTranscribeResponse:
+    """Transcribe uploaded audio using Gemini 3.5 Transcribe without storing raw audio."""
+    settings = get_settings()
+    service = GeminiTranscribeService(
+        api_key=settings.gemini_api_key,
+        model=settings.gemini_transcribe_model,
+    )
+    if not service.is_available():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="GEMINI_API_KEY is not configured for Gemini speech transcription.",
+        )
+
+    audio_bytes = await audio.read()
+    if not audio_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Uploaded audio file is empty.",
+        )
+    if len(audio_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Audio file exceeds 10 MB limit.",
+        )
+
+    try:
+        result = service.transcribe(
+            audio_bytes=audio_bytes,
+            mime_type=audio.content_type or "audio/webm",
+            language_hint=language,
+        )
+        return VoiceTranscribeResponse(
+            transcript=result.transcript,
+            detected_language=result.detected_language,
+            provider=result.provider,
+            model=result.model,
+        )
+    except SpeechServiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post("/api/speech/transcribe")
@@ -103,13 +171,11 @@ def get_assistant_status() -> AssistantStatusResponse:
         if active_provider.get_status().provider == "ollama"
         else gemini_status
     )
-    speech_status = GoogleCloudSpeechService(settings).get_status()
-
     return AssistantStatusResponse(
         active_llm=LLMProviderStatusResponse(**active_status.to_dict()),
         ollama=LLMProviderStatusResponse(**ollama_status.to_dict()),
         gemini=LLMProviderStatusResponse(**gemini_status.to_dict()),
-        speech=SpeechProviderStatusResponse(**speech_status.to_dict()),
+        speech=_build_speech_status_response(settings),
     )
 
 

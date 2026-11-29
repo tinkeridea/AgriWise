@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import FarmHistorySection from "@/components/FarmHistorySection";
 import FarmerHomeView, { type NavTab } from "@/components/FarmerHomeView";
 import FarmerProfileCard from "@/components/FarmerProfileCard";
+import FieldIntelligenceReportSection from "@/components/FieldIntelligenceReportSection";
 import MyFieldsSection from "@/components/MyFieldsSection";
 import VegetationIntelligenceSection from "@/components/VegetationIntelligenceSection";
 import VoiceAssistantSection from "@/components/VoiceAssistantSection";
@@ -16,6 +18,18 @@ import {
   type FieldObservationsResponse,
   type FieldRecord,
 } from "@/lib/api";
+
+const FieldSatelliteMapSection = dynamic(
+  () => import("@/components/FieldSatelliteMapSection"),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="agri-surface-ivory rounded-3xl p-6 text-xs text-forest-700">
+        Loading Field Map &amp; Satellite Visualization...
+      </div>
+    ),
+  }
+);
 
 const ENV_DEMO_MODE =
   (process.env.NEXT_PUBLIC_DEMO_MODE ?? "true").toLowerCase() !== "false";
@@ -321,7 +335,17 @@ export default function DashboardClient() {
         )}
 
         {activeTab === "health" && (
-          <div className="agri-card-enter">
+          <div className="agri-card-enter space-y-6">
+            <FieldIntelligenceReportSection
+              activeFarmer={activeFarmer}
+              selectedField={selectedField}
+            />
+            <FieldSatelliteMapSection
+              selectedField={selectedField}
+              observations={homeObs}
+              observationsLoading={homeObsLoading}
+              observationsError={homeObsError}
+            />
             <VegetationIntelligenceSection
               activeFarmer={activeFarmer}
               fields={fields}

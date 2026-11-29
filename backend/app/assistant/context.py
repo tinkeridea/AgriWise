@@ -158,8 +158,14 @@ def load_grounded_context(
     data_mode = _determine_data_mode(observations)
 
     valid_obs = [obs for obs in observations if obs.ndvi_avg is not None]
-    latest_obs = valid_obs[0] if valid_obs else (observations[0] if observations else None)
-    prev_obs = valid_obs[1] if len(valid_obs) > 1 else None
+    real_valid_obs = [obs for obs in valid_obs if not obs.is_demo]
+    preferred_obs = real_valid_obs if real_valid_obs else valid_obs
+    latest_obs = (
+        preferred_obs[0]
+        if preferred_obs
+        else (observations[0] if observations else None)
+    )
+    prev_obs = preferred_obs[1] if len(preferred_obs) > 1 else None
 
     delta: float | None = None
     if (

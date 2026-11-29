@@ -7,6 +7,7 @@ import type {
   FieldRecord,
 } from "@/lib/api";
 import { geoJSONPolygonToPoints } from "@/lib/geo";
+import { selectPrimaryObservation } from "@/lib/observationSelection";
 
 const FieldMapEditor = dynamic(() => import("@/components/FieldMapEditor"), {
   ssr: false,
@@ -100,11 +101,11 @@ export default function FarmerHomeView({
   onNavigate,
   onOpenVoiceFullScreen,
 }: FarmerHomeViewProps) {
-  const latest = observations?.latest_observation ?? null;
-  const previousValid =
-    observations?.observations.find(
-      (obs) => obs.id !== latest?.id && obs.ndvi_avg !== null
-    ) ?? null;
+  const {
+    latest,
+    previous: previousValid,
+    hasRealObservations,
+  } = selectPrimaryObservation(observations?.observations ?? []);
 
   const ndviDelta =
     latest &&
@@ -660,7 +661,7 @@ export default function FarmerHomeView({
                       : "bg-forest-900 text-warm-50"
                   }`}
                 >
-                  {latest.is_demo ? "DEMO DATA" : "Real Observation"}
+                  {latest.is_demo ? "DEMO DATA" : "REAL SATELLITE DATA"}
                 </span>
               )}
             </div>
@@ -726,9 +727,11 @@ export default function FarmerHomeView({
 
           <div className="mt-5 flex items-center justify-between border-t border-warm-200/80 pt-3.5">
             <span className="text-[11px] text-forest-700">
-              {observations?.provider_status.enabled
-                ? "Satellite feed connected"
-                : "Live satellite feed not connected"}
+              {hasRealObservations && latest
+                ? `Satellite imagery available — latest observation: ${latest.observation_date}`
+                : observations?.provider_status.enabled
+                  ? "Satellite feed connected (periodic passes)"
+                  : "Live satellite feed not connected"}
             </span>
             <button
               type="button"
@@ -815,11 +818,15 @@ export default function FarmerHomeView({
                   <span className="font-bold text-forest-950">
                     Observation ({latest.observation_date})
                   </span>
-                  {latest.is_demo && (
-                    <span className="rounded bg-limeaccent-400 px-2 py-0.5 text-[10px] font-bold text-forest-950">
-                      DEMO DATA
-                    </span>
-                  )}
+                  <span
+                    className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                      latest.is_demo
+                        ? "bg-limeaccent-400 text-forest-950"
+                        : "bg-forest-900 text-warm-50"
+                    }`}
+                  >
+                    {latest.is_demo ? "DEMO DATA" : "REAL SATELLITE DATA"}
+                  </span>
                 </div>
                 <p className="mt-1 text-forest-900">
                   {selectedField.name}: Average NDVI{" "}
@@ -850,7 +857,7 @@ export default function FarmerHomeView({
               </div>
             ))}
 
-            {!observations?.provider_status.enabled && (
+            {!hasRealObservations && !observations?.provider_status.enabled && (
               <div className="relative rounded-xl border border-sage-300 bg-sage-50/90 p-3.5 text-forest-900">
                 <span
                   aria-hidden="true"

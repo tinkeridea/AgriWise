@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  fetchFieldSatelliteObservations,
   getFieldObservations,
   getSatelliteStatus,
   type EarthEngineStatus,
@@ -10,6 +11,7 @@ import {
   type FieldObservationsResponse,
   type FieldRecord,
 } from "@/lib/api";
+import { selectPrimaryObservation } from "@/lib/observationSelection";
 
 interface VegetationIntelligenceSectionProps {
   activeFarmer: FarmerProfile | null;
@@ -36,6 +38,131 @@ function formatNdvi(value: number | null): string {
   return value === null ? "Unavailable" : value.toFixed(2);
 }
 
+function NdviTimeSeriesChart({
+  observations,
+}: {
+  observations: FieldObservation[];
+}) {
+  const points = [...observations]
+    .filter((obs) => obs.ndvi_avg !== null)
+    .sort((a, b) => a.observation_date.localeCompare(b.observation_date));
+
+  if (points.length === 0) {
+    return null;
+  }
+
+  const width = 640;
+  const height = 180;
+  const padX = 36;
+  const padY = 20;
+  const plotW = width - padX * 2;
+  const plotH = height - padY * 2;
+
+  const coords = points.map((obs, idx) => {
+    const x =
+      points.length === 1
+        ? padX + plotW / 2
+        : padX + (idx / (points.length - 1)) * plotW;
+    const clamped = Math.max(0, Math.min(1, obs.ndvi_avg ?? 0));
+    const y = padY + (1 - clamped) * plotH;
+    return { x, y, obs };
+  });
+
+  const polylinePoints = coords.map((c) => `${c.x},${c.y}`).join(" ");
+
+  return (
+    <div className="rounded-xl border border-warm-200 bg-warm-50 p-4">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-forest-800">
+          NDVI Time-Series (0.0 – 1.0)
+        </h3>
+        <div className="flex items-center gap-3 text-[11px] text-forest-700">
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2.5 w-2.5 rounded-full bg-forest-900" />
+            Real Satellite
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2.5 w-2.5 rounded-full bg-limeaccent-500" />
+            Demo
+          </span>
+        </div>
+      </div>
+      <div className="w-full overflow-x-auto">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="h-44 w-full min-w-[360px]"
+          role="img"
+          aria-label="NDVI time-series chart"
+        >
+          {[0, 0.25, 0.5, 0.75, 1].map((tick) => {
+            const y = padY + (1 - tick) * plotH;
+            return (
+              <g key={tick}>
+                <line
+                  x1={padX}
+                  y1={y}
+                  x2={width - padX}
+                  y2={y}
+                  stroke="#e5e7eb"
+                  strokeDasharray="3 3"
+                />
+                <text
+                  x={padX - 6}
+                  y={y + 3}
+                  textAnchor="end"
+                  fontSize="10"
+                  fill="#4b5563"
+                >
+                  {tick.toFixed(2)}
+                </text>
+              </g>
+            );
+          })}
+          {coords.length > 1 && (
+            <polyline
+              fill="none"
+              stroke="#1b4332"
+              strokeWidth="2.5"
+              points={polylinePoints}
+            />
+          )}
+          {coords.map(({ x, y, obs }) => (
+            <g key={obs.id}>
+              <circle
+                cx={x}
+                cy={y}
+                r="5"
+                fill={obs.is_demo ? "#84cc16" : "#1b4332"}
+                stroke="#ffffff"
+                strokeWidth="1.5"
+              />
+              <text
+                x={x}
+                y={y - 9}
+                textAnchor="middle"
+                fontSize="10"
+                fontWeight="600"
+                fill="#1b4332"
+              >
+                {obs.ndvi_avg?.toFixed(2)}
+              </text>
+              <text
+                x={x}
+                y={height - 4}
+                textAnchor="middle"
+                fontSize="9"
+                fill="#4b5563"
+              >
+                {obs.observation_date.slice(5)}
+              </text>
+            </g>
+          ))}
+        </svg>
+      </div>
+    </div>
+  );
+}
+
 export default function VegetationIntelligenceSection({
   activeFarmer,
   fields,
@@ -48,6 +175,9 @@ export default function VegetationIntelligenceSection({
     null
   );
   const [loading, setLoading] = useState<boolean>(false);
+  const [fetchingSatellite, setFetchingSatellite] = useState<boolean>(false);
+  const [fetchMessage, setFetchMessage] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const selectedField =
@@ -94,7 +224,45 @@ export default function VegetationIntelligenceSection({
     loadObservations();
   }, [loadObservations]);
 
-  const latest: FieldObservation | null = obsData?.latest_observation ?? null;
+  const handleRefreshSatelliteData = useCallback(async () => {
+    if (!activeFarmer || !selectedField) return;
+    setFetchingSatellite(true);
+    setFetchMessage(null);
+    setFetchError(null);
+    try {
+      const res = await fetchFieldSatelliteObservations(
+        selectedField.id,
+        activeFarmer.id,
+        { maxCloudPct: 20 }
+      );
+      if (res.status === "no_imagery") {
+        setFetchMessage(
+          "No cloud-free Sentinel-2 scenes were found in the last 30 days."
+        );
+      } else {
+        setFetchMessage(
+          `Fetched ${res.saved_count} real Sentinel-2 observation(s) (${res.acquisition_dates.join(", ")}).`
+        );
+        await loadObservations();
+      }
+    } catch (err) {
+      setFetchError(
+        err instanceof Error
+          ? err.message
+          : "Failed to fetch Sentinel-2 satellite data."
+      );
+    } finally {
+      setFetchingSatellite(false);
+    }
+  }, [activeFarmer, selectedField, loadObservations]);
+
+  const {
+    latest,
+    hasRealObservations,
+  } = selectPrimaryObservation(obsData?.observations ?? []);
+  const latestRealObservation: FieldObservation | null = hasRealObservations
+    ? latest
+    : null;
   const effectiveProvider = obsData?.provider_status ?? providerStatus;
 
   return (
@@ -147,40 +315,72 @@ export default function VegetationIntelligenceSection({
           )}
           <button
             type="button"
-            disabled={!selectedField || loading}
+            disabled={!selectedField || loading || fetchingSatellite}
             onClick={loadObservations}
+            className="rounded-lg border border-warm-200 bg-warm-50 px-3.5 py-1.5 text-xs font-semibold text-forest-900 hover:bg-warm-100 disabled:opacity-50"
+          >
+            {loading ? "Loading..." : "Reload List"}
+          </button>
+          <button
+            type="button"
+            disabled={
+              !selectedField ||
+              loading ||
+              fetchingSatellite ||
+              !effectiveProvider?.enabled
+            }
+            onClick={handleRefreshSatelliteData}
             className="rounded-lg bg-forest-900 px-3.5 py-1.5 text-xs font-semibold text-warm-50 hover:bg-forest-800 disabled:opacity-50"
           >
-            {loading ? "Loading..." : "Refresh Observations"}
+            {fetchingSatellite
+              ? "Fetching Sentinel-2..."
+              : "Refresh Satellite Data"}
           </button>
         </div>
       </div>
+
+      {fetchMessage && (
+        <div className="mt-3 rounded-lg border border-forest-200 bg-forest-50 px-3 py-2 text-xs text-forest-900">
+          {fetchMessage}
+        </div>
+      )}
+      {fetchError && (
+        <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+          {fetchError}
+        </div>
+      )}
 
       {/* Satellite Service Status Banner */}
       {effectiveProvider && (
         <div
           className={`mt-4 rounded-lg border px-4 py-3 text-xs ${
-            effectiveProvider.enabled
+            hasRealObservations || effectiveProvider.enabled
               ? "border-forest-700/30 bg-forest-100 text-forest-950"
               : "border-warm-200 bg-warm-100 text-forest-900"
           }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-semibold">
-              {effectiveProvider.enabled
-                ? "Satellite Service Connected"
-                : "Live Satellite Feed Not Connected"}
+              {hasRealObservations && latestRealObservation
+                ? `Satellite imagery available — latest observation: ${latestRealObservation.observation_date}`
+                : effectiveProvider.enabled
+                  ? "Satellite Service Connected"
+                  : "Live Satellite Feed Not Connected"}
             </span>
             <span className="rounded bg-white px-2 py-0.5 text-[11px] font-medium text-forest-800">
-              {effectiveProvider.enabled
-                ? "Real Satellite Mode"
-                : "Demo Observations Only"}
+              {hasRealObservations
+                ? "REAL SATELLITE DATA"
+                : effectiveProvider.enabled
+                  ? "Real Satellite Mode"
+                  : "Demo Observations Only"}
             </span>
           </div>
           <p className="mt-1 text-forest-800">
-            {effectiveProvider.enabled
-              ? "Satellite observations use recorded pass dates and cloud quality filtering."
-              : "Real satellite imagery is not connected yet. Any sample readings shown below are clearly marked as DEMO DATA and are not real satellite measurements."}
+            {hasRealObservations
+              ? "Satellite imagery is collected periodically on satellite pass dates (not continuously live), with cloud quality filtering."
+              : effectiveProvider.enabled
+                ? "Satellite observations use recorded pass dates and cloud quality filtering."
+                : "Real satellite imagery is not connected yet. Any sample readings shown below are clearly marked as DEMO DATA and are not real satellite measurements."}
           </p>
         </div>
       )}
@@ -263,7 +463,7 @@ export default function VegetationIntelligenceSection({
                         : "bg-forest-100 text-forest-900"
                     }`}
                   >
-                    {latest.is_demo ? "DEMO DATA" : "Real / Calculated"}
+                    {latest.is_demo ? "DEMO DATA" : "REAL SATELLITE DATA"}
                   </span>
                 </p>
               </div>
@@ -361,6 +561,23 @@ export default function VegetationIntelligenceSection({
                 </div>
               ))}
             </div>
+          </div>
+
+          {/* NDVI Time-Series Chart */}
+          <NdviTimeSeriesChart observations={obsData.observations} />
+
+          {/* Simple Hindi/Hinglish NDVI Explanation */}
+          <div className="rounded-xl border border-warm-200 bg-warm-50 px-4 py-3 text-xs text-forest-900">
+            <p className="font-semibold">
+              NDVI kya hai? (सरल जानकारी):
+            </p>
+            <p className="mt-1 text-forest-800">
+              NDVI satellite se dikhne wali khet ki hariyali (vegetation
+              greenness) ka ek number hai (0 se 1 ke beech). Zyada number ka
+              matlab khet mein hariyali zyada hai, aur kam number ka matlab
+              hariyali kam hai. Yeh kisi bimari ya fasal ki final halat ki
+              pakki jaanch nahi hai — khet mein jaakar khud dekhna zaroori hai.
+            </p>
           </div>
 
           {/* Accuracy & Safety Disclaimer */}

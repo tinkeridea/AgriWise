@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from app.config import get_settings
 from app.models import (
     EarthEngineStatusResponse,
+    FieldIntelligenceReportResponse,
     FieldObservationResponse,
     FieldObservationsListResponse,
     ObservationNDVICreate,
@@ -28,6 +29,7 @@ from app.satellite.ndvi import (
     describe_vegetation_condition,
     summarize_ndvi_samples,
 )
+from app.satellite.report import build_field_intelligence_report
 
 router = APIRouter(tags=["satellite"])
 
@@ -127,6 +129,43 @@ def satellite_provider_status() -> EarthEngineStatusResponse:
     """Return explicit Google Earth Engine configuration and readiness status."""
     ee_status = get_earth_engine_status(get_settings())
     return EarthEngineStatusResponse(**ee_status.to_dict())
+
+
+@router.get(
+    "/api/fields/{field_id}/report",
+    response_model=FieldIntelligenceReportResponse,
+)
+def get_field_intelligence_report(
+    field_id: UUID,
+    farmer_id: UUID | None = Query(default=None),
+) -> FieldIntelligenceReportResponse:
+    """Return a provenance-aware Field Intelligence Report from stored observations."""
+    settings = get_settings()
+
+    try:
+        with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
+            with conn.cursor() as cur:
+                _, field_name = _verify_field_ownership(cur, field_id, farmer_id)
+                cur.execute(
+                    f"SELECT {_OBS_COLUMNS} FROM field_observations "
+                    "WHERE field_id = %s ORDER BY observation_date DESC, created_at DESC;",
+                    (str(field_id),),
+                )
+                rows = cur.fetchall()
+
+            observations = [_row_to_observation(row) for row in rows]
+            return build_field_intelligence_report(
+                field_id=field_id,
+                field_name=field_name,
+                observations=observations,
+            )
+    except HTTPException:
+        raise
+    except psycopg.Error as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error: {exc}",
+        ) from exc
 
 
 @router.get(

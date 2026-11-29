@@ -2,8 +2,8 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import logging
 
-import psycopg
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -11,19 +11,23 @@ from app.config import get_settings
 from app.db import check_database_health
 from app.routers import assistant, farmers, fields, observations
 from app.satellite.earth_engine import get_earth_engine_status
-from app.schema import ensure_schema
+from app.schema import SchemaInitializationError, ensure_schema
 
+logger = logging.getLogger("agriwise.main")
 settings = get_settings()
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(app_instance: FastAPI):
     """Ensure PostgreSQL/PostGIS schema is initialized on startup if DB is reachable."""
+    app_instance.state.schema_initialized = False
+    app_instance.state.schema_error = None
     try:
         ensure_schema(get_settings().database_url)
-    except psycopg.Error:
-        # Keep app running so /health can report degraded status cleanly.
-        pass
+        app_instance.state.schema_initialized = True
+    except SchemaInitializationError as exc:
+        app_instance.state.schema_error = str(exc)
+        logger.error("Schema initialization failed on startup: %s", exc)
     yield
 
 
@@ -66,6 +70,8 @@ def health_check() -> dict[str, object]:
             "connected": db_status["connected"],
             "postgis_enabled": bool(db_status["postgis_version"]),
             "postgis_version": db_status["postgis_version"],
+            "schema_initialized": getattr(app.state, "schema_initialized", None),
+            "schema_error": getattr(app.state, "schema_error", None),
             "error": db_status["error"],
         },
         "integrations": {

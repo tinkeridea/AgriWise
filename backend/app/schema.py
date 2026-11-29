@@ -1,12 +1,20 @@
 """Idempotent PostgreSQL/PostGIS schema initialization and demo account seeding."""
 
+import logging
+
 import psycopg
+from psycopg import sql
+
+logger = logging.getLogger("agriwise.schema")
 
 DEMO_FARMER_ID = "00000000-0000-0000-0000-000000000001"
 
+
+class SchemaInitializationError(RuntimeError):
+    """Raised when required extensions or schema statements fail to initialize."""
+
+
 SCHEMA_STATEMENTS = (
-    "CREATE EXTENSION IF NOT EXISTS postgis;",
-    "CREATE EXTENSION IF NOT EXISTS pgcrypto;",
     """
     CREATE TABLE IF NOT EXISTS farmers (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -88,10 +96,50 @@ SCHEMA_STATEMENTS = (
 )
 
 
+def _ensure_postgis_available(cur: psycopg.Cursor) -> None:
+    """Verify PostGIS is enabled (including Supabase's extensions schema) or create it."""
+    cur.execute(
+        "SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'postgis';"
+    )
+    row = cur.fetchone()
+    if row is None:
+        logger.info("PostGIS extension not found; attempting CREATE EXTENSION postgis.")
+        try:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS postgis;")
+        except psycopg.Error as exc:
+            raise SchemaInitializationError(
+                "PostGIS extension is not installed and could not be created automatically. "
+                "Enable PostGIS in your database (e.g. Supabase Dashboard -> Database -> Extensions)."
+            ) from exc
+        return
+
+    ext_schema = row[0]
+    cur.execute("SELECT current_schemas(false);")
+    schemas_row = cur.fetchone()
+    active_schemas = list(schemas_row[0]) if schemas_row and schemas_row[0] else []
+    if ext_schema and ext_schema not in active_schemas:
+        logger.info(
+            "Adding PostGIS schema '%s' to session search_path.", ext_schema
+        )
+        cur.execute(
+            sql.SQL("SET search_path TO {}, public;").format(
+                sql.Identifier(ext_schema)
+            )
+        )
+
+
 def ensure_schema(database_url: str) -> None:
     """Create required tables, spatial indexes, and demo farmer if missing."""
-    with psycopg.connect(database_url, connect_timeout=5) as conn:
-        with conn.cursor() as cur:
-            for stmt in SCHEMA_STATEMENTS:
-                cur.execute(stmt)
-        conn.commit()
+    try:
+        with psycopg.connect(database_url, connect_timeout=5) as conn:
+            with conn.cursor() as cur:
+                _ensure_postgis_available(cur)
+                for stmt in SCHEMA_STATEMENTS:
+                    cur.execute(stmt)
+            conn.commit()
+    except SchemaInitializationError:
+        raise
+    except psycopg.Error as exc:
+        raise SchemaInitializationError(
+            f"Database schema initialization failed: {exc}"
+        ) from exc
