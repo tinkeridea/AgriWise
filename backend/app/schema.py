@@ -8,6 +8,12 @@ from psycopg import sql
 logger = logging.getLogger("agriwise.schema")
 
 DEMO_FARMER_ID = "00000000-0000-0000-0000-000000000001"
+DEMO_FIELD_ID = "4b257622-e7aa-4e9c-a454-77d4cb51b83e"
+DEMO_FIELD_GEOJSON = (
+    '{"type": "Polygon", "coordinates": [[[76.984119, 29.686711], '
+    '[76.987553, 29.684026], [76.984463, 29.681938], '
+    '[76.980858, 29.682833], [76.981373, 29.68686], [76.984119, 29.686711]]]}'
+)
 
 
 class SchemaInitializationError(RuntimeError):
@@ -89,6 +95,28 @@ SCHEMA_STATEMENTS = (
         'Ramesh Kumar (Demo Farmer)',
         'Hinglish',
         'Karnal, Haryana',
+        TRUE
+    )
+    ON CONFLICT (id) DO NOTHING;
+    """,
+    f"""
+    INSERT INTO fields (
+        id, farmer_id, name, crop_name, sowing_date, irrigation_source,
+        area_unit, reported_area, calculated_area_hectares,
+        boundary_geojson, geom, boundary_confirmed
+    )
+    VALUES (
+        '{DEMO_FIELD_ID}',
+        '{DEMO_FARMER_ID}',
+        'North canal plot',
+        'wheat',
+        '2026-11-01',
+        'Canal',
+        'acres',
+        57.6636892511991,
+        23.3356671185493,
+        '{DEMO_FIELD_GEOJSON}'::jsonb,
+        ST_SetSRID(ST_GeomFromGeoJSON('{DEMO_FIELD_GEOJSON}'), 4326),
         TRUE
     )
     ON CONFLICT (id) DO NOTHING;

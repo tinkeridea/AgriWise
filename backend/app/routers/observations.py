@@ -146,14 +146,8 @@ def get_field_intelligence_report(
         with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
             with conn.cursor() as cur:
                 _, field_name = _verify_field_ownership(cur, field_id, farmer_id)
-                cur.execute(
-                    f"SELECT {_OBS_COLUMNS} FROM field_observations "
-                    "WHERE field_id = %s ORDER BY observation_date DESC, created_at DESC;",
-                    (str(field_id),),
-                )
-                rows = cur.fetchall()
 
-            observations = [_row_to_observation(row) for row in rows]
+            observations = _load_or_seed_observations(conn, field_id, order="desc")
             return build_field_intelligence_report(
                 field_id=field_id,
                 field_name=field_name,

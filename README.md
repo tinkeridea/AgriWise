@@ -30,6 +30,12 @@ AgriWise is a geospatial precision agriculture platform foundation built with a 
    - Backend Health Check: <http://localhost:8000/health>
    - Backend API Docs: <http://localhost:8000/docs>
 
+4. Stop all containers when finished:
+
+   ```bash
+   docker compose down
+   ```
+
 ## Local Development (Without Docker)
 
 ### Backend
