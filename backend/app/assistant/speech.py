@@ -340,3 +340,52 @@ class GeminiTranscribeService:
             provider="gemini",
             model=self.model,
         )
+
+
+class EdgeNeuralTTSService:
+    """Free Indian Hindi/Hinglish neural TTS using Microsoft Edge Neural voices."""
+
+    VOICE_MAP = {
+        "Hindi": "hi-IN-SwaraNeural",
+        "Hinglish": "hi-IN-SwaraNeural",
+        "English": "en-IN-NeerjaNeural",
+    }
+
+    def __init__(self, rate: str = "-5%") -> None:
+        self.rate = rate
+
+    def get_voice_for_language(self, language: str) -> str:
+        return self.VOICE_MAP.get(language, "hi-IN-SwaraNeural")
+
+    async def synthesize_async(self, text: str, language: str = "Hinglish") -> bytes:
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("Text to synthesize cannot be empty.")
+
+        try:
+            import edge_tts  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise SpeechServiceUnavailableError(
+                "edge-tts package is not installed."
+            ) from exc
+
+        voice = self.get_voice_for_language(language)
+        try:
+            communicate = edge_tts.Communicate(
+                cleaned, voice=voice, rate=self.rate
+            )
+            chunks: list[bytes] = []
+            async for chunk in communicate.stream():
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    chunks.append(chunk["data"])
+            audio_bytes = b"".join(chunks)
+        except Exception as exc:
+            raise SpeechServiceUnavailableError(
+                f"Neural Hindi TTS synthesis failed: {exc}"
+            ) from exc
+
+        if not audio_bytes:
+            raise SpeechServiceUnavailableError(
+                "Neural Hindi TTS returned empty audio."
+            )
+        return audio_bytes

@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.request
@@ -225,7 +226,10 @@ class OllamaProvider(LLMProvider):
 
         elapsed = time.monotonic() - start
         message = data.get("message") or {}
-        content = str(message.get("content", "")).strip()
+        raw_content = str(message.get("content", ""))
+        content = re.sub(
+            r"<think>.*?</think>", "", raw_content, flags=re.DOTALL | re.IGNORECASE
+        ).strip()
         logger.info(
             "Ollama generation completed in %.2fs (eval_count=%s, load_ms=%.0f)",
             elapsed,
@@ -274,9 +278,10 @@ class GeminiProvider(LLMProvider):
         if not status.available:
             raise LLMUnavailableError(status.reason)
 
+        model_id = self.model.removeprefix("models/").strip()
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{model_id}:generateContent"
         )
         payload = json.dumps(
             {
@@ -289,7 +294,10 @@ class GeminiProvider(LLMProvider):
         req = urllib.request.Request(
             url,
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            },
             method="POST",
         )
         try:

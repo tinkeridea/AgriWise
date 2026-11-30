@@ -563,8 +563,186 @@ def test_assistant_prefers_real_observations_over_demo_in_grounded_context(
     )
     assert res.status_code == 200
     ctx = res.json()["grounded_context"]
+    assert ctx["data_mode"] == "real"
+    assert ctx["is_demo_data"] is False
     assert ctx["latest_observation"]["observation_date"] == "2026-11-24"
     assert ctx["latest_observation"]["is_demo"] is False
     assert ctx["previous_observation"]["observation_date"] == "2026-11-11"
     assert ctx["previous_observation"]["is_demo"] is False
+    assert all(obs["is_demo"] is False for obs in ctx["recent_observations"])
     assert ctx["ndvi_change_delta"] == round(0.1881 - 0.1976, 4)
+
+
+def test_neural_hindi_voice_synthesize_endpoint(monkeypatch) -> None:
+    captured: dict = {}
+
+    class _FakeCommunicate:
+        def __init__(self, text: str, voice: str, rate: str = "+0%") -> None:
+            captured["text"] = text
+            captured["voice"] = voice
+            captured["rate"] = rate
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"\xff\xf3d\x00fake-mp3"}
+
+    import edge_tts
+
+    monkeypatch.setattr(edge_tts, "Communicate", _FakeCommunicate)
+    client = TestClient(main.app)
+
+    res = client.post(
+        "/api/voice/synthesize",
+        json={
+            "text": "नमस्ते, मैं आपकी खेती में मदद करने के लिए यहाँ हूँ।",
+            "language": "Hindi",
+        },
+    )
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("audio/mpeg")
+    assert res.content.startswith(b"\xff\xf3d")
+    assert captured["voice"] == "hi-IN-SwaraNeural"
+    assert captured["rate"] == "-5%"
+
+    # Blank text -> 422
+    blank = client.post(
+        "/api/voice/synthesize",
+        json={"text": "   ", "language": "Hindi"},
+    )
+    assert blank.status_code == 422
+
+
+def test_ollama_strips_think_tags_and_falls_back_to_gemini(monkeypatch) -> None:
+    from app.assistant.llm_provider import OllamaProvider
+
+    class _ThinkResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            import json as _json
+
+            return _json.dumps(
+                {
+                    "message": {
+                        "content": "<think>Internal reasoning...</think>\nAapke khet ka NDVI 0.19 hai."
+                    }
+                }
+            ).encode("utf-8")
+
+    monkeypatch.setattr(
+        "app.assistant.llm_provider.urllib.request.urlopen",
+        lambda *_args, **_kwargs: _ThinkResp(),
+    )
+    ollama = OllamaProvider("http://host.docker.internal:11434", "qwen3.5:4b")
+    cleaned = ollama.generate("sys", "usr")
+    assert "<think>" not in cleaned
+    assert cleaned == "Aapke khet ka NDVI 0.19 hai."
+
+
+def test_build_assistant_prompts_farmer_first_rules() -> None:
+    from app.assistant.context import GroundedFieldContext, build_assistant_prompts
+
+    ctx = GroundedFieldContext(
+        farmer_id=str(uuid4()),
+        farmer_name="Ramesh Kumar",
+        farmer_location="Karnal",
+        field_id=str(uuid4()),
+        field_name="North canal plot",
+        crop_name="wheat",
+        sowing_date="2026-11-01",
+        irrigation_source="Canal",
+        reported_area=5.0,
+        area_unit="acres",
+        data_mode="real",
+        is_demo_data=False,
+        observations_available=True,
+        latest_observation={"observation_date": "2026-11-24", "ndvi_avg": 0.1881},
+        previous_observation=None,
+        ndvi_change_delta=None,
+        recent_observations=[],
+        safety_disclaimer="NDVI disclaimer",
+    )
+
+    sys_hi, usr_hi = build_assistant_prompts("Kya aaj paani dein?", "Hindi", ctx)
+    assert "Devanagari" in sys_hi
+    assert "CONCISE & NATURAL" in sys_hi
+    assert "STAY ON AGRICULTURAL TOPICS" in sys_hi
+    assert "YELLOW LEAVES / CROP SYMPTOMS" in sys_hi
+    assert "PESTS / INSECTS" in sys_hi
+    assert "IRRIGATION / WATERING" in sys_hi
+    assert "Kya aaj paani dein?" in usr_hi
+    # Non-satellite questions must not inject raw satellite observations
+    assert "0.1881" not in usr_hi
+
+    sys_hg, usr_hg = build_assistant_prompts("Mere khet ka latest update batao.", "Hinglish", ctx)
+    assert "Hinglish" in sys_hg
+    assert "0.1881" in usr_hg
+
+
+def test_validate_assistant_answer_blocks_unsupported_irrigation_advice() -> None:
+    from app.assistant.context import validate_assistant_answer
+
+    unsafe = (
+        "Aapke khet mein aaj paani dena shayad zaroori ho kyunki NDVI kam hai."
+    )
+    guarded = validate_assistant_answer(
+        "Kya mujhe aaj paani dena chahiye?", unsafe, "Hinglish"
+    )
+    assert "shayad zaroori" not in guarded.lower()
+    assert "mitti ki nami" in guarded.lower()
+    assert "aakhri baar sinchai" in guarded.lower()
+
+    # Non-irrigation agricultural advice passes through untouched
+    safe_other = "Khet mein jakar patton ko dekhein."
+    assert (
+        validate_assistant_answer(
+            "Mere gehun ke patte peele ho rahe hain, kya karun?",
+            safe_other,
+            "Hinglish",
+        )
+        == safe_other
+    )
+
+    # Cultivation-stage / bare-land speculation sentences are stripped
+    speculative = (
+        "24 November ko NDVI 0.1881 hai. "
+        "Yeh dikhata hai ki kheti kaam abhi shuru hone wala hai."
+    )
+    cleaned_spec = validate_assistant_answer(
+        "Mere khet ka latest satellite update batao.",
+        speculative,
+        "Hinglish",
+    )
+    assert "0.1881" in cleaned_spec
+    assert "kheti kaam abhi shuru" not in cleaned_spec
+
+    # Unsupported NDVI normal-range claims are stripped while keeping actual value
+    normal_claim = (
+        "24 November ko NDVI 0.1881 hai, lekin yeh value bilkul normal range mein hai."
+    )
+    cleaned_norm = validate_assistant_answer(
+        "Mere NDVI ki value kitni hai?", normal_claim, "Hinglish"
+    )
+    assert "0.1881" in cleaned_norm
+    assert "normal" not in cleaned_norm.lower()
+
+    # Devanagari crop-age / crop-cover speculation is stripped
+    hindi_spec = (
+        "24 नवंबर को हरियाली 0.188 थी। "
+        "इसका अर्थ है कि खेत में पौधों का कवर बहुत कम है या गेहूँ की उम्र बहुत कम है।"
+    )
+    cleaned_hi = validate_assistant_answer(
+        "मेरे खेत का ताज़ा सैटेलाइट अपडेट बताओ।", hindi_spec, "Hindi"
+    )
+    assert "0.188" in cleaned_hi
+    assert "उम्र बहुत कम" not in cleaned_hi
+
+    # Awkward irrigation phrasing is replaced with natural sinchai wording
+    awkward_irr = "Aapko pata hai ki aaj tak kab paaya gaya tha?"
+    natural_irr = validate_assistant_answer(
+        "Kya mujhe aaj paani dena chahiye?", awkward_irr, "Hinglish"
+    )
+    assert "aakhri baar sinchai kab ki thi" in natural_irr

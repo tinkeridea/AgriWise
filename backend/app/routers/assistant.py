@@ -10,12 +10,18 @@ import psycopg
 
 logger = logging.getLogger("agriwise.assistant")
 
-from app.assistant.context import build_assistant_prompts, load_grounded_context
+from app.assistant.context import (
+    build_assistant_prompts,
+    load_grounded_context,
+    validate_assistant_answer,
+)
 from app.assistant.llm_provider import (
+    GeminiProvider,
     LLMUnavailableError,
     get_all_llm_statuses,
 )
 from app.assistant.speech import (
+    EdgeNeuralTTSService,
     GeminiTranscribeService,
     GoogleCloudSpeechService,
     SpeechServiceUnavailableError,
@@ -161,6 +167,29 @@ def synthesize_speech(payload: SpeechSynthesizeRequest) -> Response:
         ) from exc
 
 
+@router.post("/api/voice/synthesize")
+async def synthesize_voice_neural(
+    payload: SpeechSynthesizeRequest,
+) -> Response:
+    """Synthesize natural Indian Hindi/Hinglish speech using free neural TTS."""
+    tts_service = EdgeNeuralTTSService(rate="-5%")
+    try:
+        audio_bytes = await tts_service.synthesize_async(
+            payload.text, payload.language
+        )
+        return Response(content=audio_bytes, media_type="audio/mpeg")
+    except SpeechServiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+
 @router.get("/api/assistant/status", response_model=AssistantStatusResponse)
 def get_assistant_status() -> AssistantStatusResponse:
     """Report LLM (Ollama / Gemini) and Speech service availability."""
@@ -221,26 +250,56 @@ def query_assistant(payload: AssistantQueryRequest):
             try:
                 answer_text = active_provider.generate(system_prompt, user_prompt)
             except LLMUnavailableError as exc:
-                logger.warning(
-                    "Assistant generation failed (503) for provider=%s model=%s: %s",
-                    provider_status.provider,
-                    provider_status.model,
-                    exc,
-                )
-                return JSONResponse(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    content={
-                        "detail": f"AI model request failed: {exc}. No AI answer was generated.",
-                        "provider_status": {
-                            **provider_status.to_dict(),
-                            "available": False,
-                            "status": "unavailable",
+                if (
+                    provider_status.provider == "ollama"
+                    and gemini_status.available
+                    and settings.llm_provider != "ollama_only"
+                ):
+                    logger.warning(
+                        "Ollama generation failed (%s); falling back to Gemini (%s).",
+                        exc,
+                        gemini_status.model,
+                    )
+                    try:
+                        gemini_fallback = GeminiProvider(
+                            settings.gemini_api_key, settings.gemini_model
+                        )
+                        answer_text = gemini_fallback.generate(
+                            system_prompt, user_prompt
+                        )
+                        provider_status = gemini_status
+                    except LLMUnavailableError as fallback_exc:
+                        exc = fallback_exc
+                    else:
+                        fallback_exc = None
+                else:
+                    fallback_exc = exc
+
+                if "answer_text" not in locals():
+                    logger.warning(
+                        "Assistant generation failed (503) for provider=%s model=%s: %s",
+                        provider_status.provider,
+                        provider_status.model,
+                        exc,
+                    )
+                    return JSONResponse(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        content={
+                            "detail": f"AI model request failed: {exc}. No AI answer was generated.",
+                            "provider_status": {
+                                **provider_status.to_dict(),
+                                "available": False,
+                                "status": "unavailable",
+                            },
+                            "ollama": ollama_status.to_dict(),
+                            "gemini": gemini_status.to_dict(),
+                            "grounded_context": context.to_summary_dict(),
                         },
-                        "ollama": ollama_status.to_dict(),
-                        "gemini": gemini_status.to_dict(),
-                        "grounded_context": context.to_summary_dict(),
-                    },
-                )
+                    )
+
+            answer_text = validate_assistant_answer(
+                payload.question, answer_text, payload.language
+            )
 
             saved_to_history = False
             if payload.save_history:
