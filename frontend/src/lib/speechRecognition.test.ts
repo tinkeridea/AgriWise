@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import {
   extractSpeechResults,
   finalizeSessionTranscript,
   getRecognitionLocale,
   mapSpeechError,
+  resolveInitialQuestionDraft,
 } from "./speechRecognition.ts";
 
 test("getRecognitionLocale maps Hindi, English, and Hinglish locales accurately", () => {
@@ -60,4 +63,50 @@ test("mapSpeechError gives actionable guidance and notes preserved partial text"
 
   const msgDenied = mapSpeechError("not-allowed", false);
   assert.match(msgDenied, /Microphone permission/i);
+});
+
+test("resolveInitialQuestionDraft populates empty or sample-prefilled box, protects manual input, and allows second sample selection", () => {
+  assert.equal(
+    resolveInitialQuestionDraft("", false, "Mere khet ka haal batao."),
+    "Mere khet ka haal batao."
+  );
+  // Manual input must never be overwritten
+  assert.equal(
+    resolveInitialQuestionDraft("My custom typed question", false, "Sample Q"),
+    null
+  );
+  // Second sample selection updates a previous sample draft
+  assert.equal(
+    resolveInitialQuestionDraft("Sample 1", true, "Sample 2"),
+    "Sample 2"
+  );
+  // Empty/null initialQuestion is ignored
+  assert.equal(resolveInitialQuestionDraft("", false, null), null);
+  assert.equal(resolveInitialQuestionDraft("", false, "   "), null);
+});
+
+test("VoiceAssistantSection and DashboardClient wire one-time handoff, browser STT stop ready UI, and preserve Gemini MediaRecorder", () => {
+  const dashboardSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../components/DashboardClient.tsx"),
+    "utf8"
+  );
+  assert.match(dashboardSrc, /initialQuestion=\{pendingAssistantQuestion\}/);
+  assert.match(
+    dashboardSrc,
+    /onConsumeInitialQuestion=\{\(\) => setPendingAssistantQuestion\(null\)\}/
+  );
+
+  const voiceSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../components/VoiceAssistantSection.tsx"),
+    "utf8"
+  );
+  assert.match(voiceSrc, /resolveInitialQuestionDraft/);
+  assert.match(voiceSrc, /onConsumeInitialQuestion\?\.\(\)/);
+  assert.match(voiceSrc, /setTranscriptReady\(Boolean\(committed\.trim\(\)\)\)/);
+  assert.match(voiceSrc, /showTranscriptReady/);
+  assert.match(voiceSrc, /ttsLoading[\s\S]*isSpeaking[\s\S]*showTranscriptReady/);
+  assert.match(voiceSrc, /min-h-\[44px\][\s\S]*handleSubmitQuestion/);
+  // Gemini MediaRecorder auto-transcribe & submit path remains intact
+  assert.match(voiceSrc, /mediaRecorderRef\.current\.state !== "inactive"/);
+  assert.match(voiceSrc, /transcribeVoiceAudio\(audioBlob, language\)/);
 });

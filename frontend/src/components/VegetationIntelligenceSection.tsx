@@ -10,8 +10,13 @@ import {
   type FieldObservation,
   type FieldObservationsResponse,
   type FieldRecord,
+  type PreferredLanguage,
 } from "@/lib/api";
-import { selectPrimaryObservation } from "@/lib/observationSelection";
+import {
+  getFieldHealthCopy,
+  getLocalizedGreennessLabel,
+} from "@/lib/fieldHealthLocalization";
+import { selectHistoryObservations } from "@/lib/observationSelection";
 
 interface VegetationIntelligenceSectionProps {
   activeFarmer: FarmerProfile | null;
@@ -26,34 +31,33 @@ function getNdviBarWidth(ndvi: number | null): string {
   return `${Math.round(clamped * 100)}%`;
 }
 
-function getNdviBadgeLabel(ndvi: number | null): string {
-  if (ndvi === null) return "Unavailable";
-  if (ndvi < 0.15) return "Very Low Greenness";
-  if (ndvi < 0.35) return "Low Greenness";
-  if (ndvi < 0.6) return "Moderate Greenness";
-  return "High Greenness";
-}
-
 function formatNdvi(value: number | null): string {
   return value === null ? "Unavailable" : value.toFixed(2);
 }
 
 function NdviTimeSeriesChart({
   observations,
+  title,
+  realLegend,
+  demoLegend,
 }: {
   observations: FieldObservation[];
+  title: string;
+  realLegend: string;
+  demoLegend: string;
 }) {
-  const points = [...observations]
-    .filter((obs) => obs.ndvi_avg !== null)
-    .sort((a, b) => a.observation_date.localeCompare(b.observation_date));
+  const { chartObservations } = selectHistoryObservations(observations);
+  const points = [...chartObservations].sort((a, b) =>
+    a.observation_date.localeCompare(b.observation_date)
+  );
 
   if (points.length === 0) {
     return null;
   }
 
-  const width = 640;
+  const width = 520;
   const height = 180;
-  const padX = 36;
+  const padX = 34;
   const padY = 20;
   const plotW = width - padX * 2;
   const plotH = height - padY * 2;
@@ -71,28 +75,28 @@ function NdviTimeSeriesChart({
   const polylinePoints = coords.map((c) => `${c.x},${c.y}`).join(" ");
 
   return (
-    <div className="rounded-xl border border-warm-200 bg-warm-50 p-4">
+    <div className="rounded-xl border border-warm-200 bg-warm-50 p-3.5 sm:p-4">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-forest-800">
-          NDVI Time-Series (0.0 – 1.0)
+          {title}
         </h3>
         <div className="flex items-center gap-3 text-[11px] text-forest-700">
           <span className="inline-flex items-center gap-1">
             <span className="h-2.5 w-2.5 rounded-full bg-forest-900" />
-            Real Satellite
+            {realLegend}
           </span>
           <span className="inline-flex items-center gap-1">
             <span className="h-2.5 w-2.5 rounded-full bg-limeaccent-500" />
-            Demo
+            {demoLegend}
           </span>
         </div>
       </div>
-      <div className="w-full overflow-x-auto">
+      <div className="w-full">
         <svg
           viewBox={`0 0 ${width} ${height}`}
-          className="h-44 w-full min-w-[360px]"
+          className="h-auto w-full"
           role="img"
-          aria-label="NDVI time-series chart"
+          aria-label={title}
         >
           {[0, 0.25, 0.5, 0.75, 1].map((tick) => {
             const y = padY + (1 - tick) * plotH;
@@ -167,7 +171,6 @@ export default function VegetationIntelligenceSection({
   activeFarmer,
   fields,
   selectedFieldId,
-  onSelectFieldId,
 }: VegetationIntelligenceSectionProps) {
   const [providerStatus, setProviderStatus] =
     useState<EarthEngineStatus | null>(null);
@@ -179,6 +182,12 @@ export default function VegetationIntelligenceSection({
   const [fetchMessage, setFetchMessage] = useState<string | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [showDetailedMetrics, setShowDetailedMetrics] =
+    useState<boolean>(false);
+
+  const language: PreferredLanguage =
+    activeFarmer?.preferred_language ?? "Hinglish";
+  const copy = getFieldHealthCopy(language);
 
   const selectedField =
     fields.find((f) => f.id === selectedFieldId) ?? fields[0] ?? null;
@@ -236,90 +245,61 @@ export default function VegetationIntelligenceSection({
         { maxCloudPct: 20 }
       );
       if (res.status === "no_imagery") {
-        setFetchMessage(
-          "No cloud-free Sentinel-2 scenes were found in the last 30 days."
-        );
+        setFetchMessage(copy.noImageryFound);
       } else {
         setFetchMessage(
-          `Fetched ${res.saved_count} real Sentinel-2 observation(s) (${res.acquisition_dates.join(", ")}).`
+          copy.fetchedImagerySuccess(res.saved_count, res.acquisition_dates)
         );
         await loadObservations();
       }
-    } catch (err) {
-      setFetchError(
-        err instanceof Error
-          ? err.message
-          : "Failed to fetch Sentinel-2 satellite data."
-      );
+    } catch {
+      setFetchError(copy.fetchImageryError);
     } finally {
       setFetchingSatellite(false);
     }
-  }, [activeFarmer, selectedField, loadObservations]);
+  }, [activeFarmer, selectedField, loadObservations, copy]);
 
-  const {
-    latest,
-    hasRealObservations,
-  } = selectPrimaryObservation(obsData?.observations ?? []);
-  const latestRealObservation: FieldObservation | null = hasRealObservations
-    ? latest
-    : null;
   const effectiveProvider = obsData?.provider_status ?? providerStatus;
+  const historySelection = selectHistoryObservations(
+    obsData?.observations ?? []
+  );
 
   return (
     <section
       id="vegetation-intelligence"
-      className="agri-surface-ivory rounded-3xl p-6 sm:p-7"
+      className="agri-surface-ivory overflow-x-hidden rounded-3xl p-4 sm:p-7"
     >
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-warm-100 pb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-warm-100 pb-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-semibold text-forest-900">
-              Vegetation Intelligence (NDVI)
+            <h2 className="text-lg font-bold text-forest-950">
+              {copy.historyTitle}
             </h2>
-            {obsData && (
+            {obsData && historySelection.observations.length > 0 && (
               <span
                 className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                  obsData.is_demo
+                  historySelection.isDemo
                     ? "bg-limeaccent-400 text-forest-950"
                     : "bg-forest-900 text-warm-50"
                 }`}
               >
-                {obsData.is_demo
-                  ? "DEMO DATA (Simulated)"
-                  : obsData.data_mode === "mixed"
-                    ? "MIXED (Real + Demo)"
-                    : "CALCULATED / REAL DATA"}
+                {historySelection.isDemo ? copy.demoBadge : copy.realBadge}
               </span>
             )}
           </div>
-          <p className="text-xs text-forest-700">
-            Field-level vegetation greenness from past observation dates (never
-            live).
+          <p className="mt-0.5 text-xs text-forest-700">
+            {copy.historySubtitle}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {fields.length > 0 && (
-            <select
-              aria-label="Select field for vegetation observations"
-              value={selectedField?.id ?? ""}
-              onChange={(e) => onSelectFieldId(e.target.value)}
-              className="rounded-lg border border-warm-200 bg-warm-50 px-3 py-1.5 text-xs font-medium text-forest-900"
-            >
-              {fields.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.name} ({f.crop_name})
-                </option>
-              ))}
-            </select>
-          )}
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
           <button
             type="button"
             disabled={!selectedField || loading || fetchingSatellite}
             onClick={loadObservations}
-            className="rounded-lg border border-warm-200 bg-warm-50 px-3.5 py-1.5 text-xs font-semibold text-forest-900 hover:bg-warm-100 disabled:opacity-50"
+            className="min-h-[44px] rounded-xl border border-warm-200 bg-warm-50 px-4 py-2 text-xs font-semibold text-forest-900 hover:bg-warm-100 disabled:opacity-50"
           >
-            {loading ? "Loading..." : "Reload List"}
+            {loading ? copy.loadingButton : copy.reloadButton}
           </button>
           <button
             type="button"
@@ -330,11 +310,11 @@ export default function VegetationIntelligenceSection({
               !effectiveProvider?.enabled
             }
             onClick={handleRefreshSatelliteData}
-            className="rounded-lg bg-forest-900 px-3.5 py-1.5 text-xs font-semibold text-warm-50 hover:bg-forest-800 disabled:opacity-50"
+            className="min-h-[44px] rounded-xl bg-forest-900 px-4 py-2 text-xs font-semibold text-warm-50 hover:bg-forest-800 disabled:opacity-50"
           >
             {fetchingSatellite
-              ? "Fetching Sentinel-2..."
-              : "Refresh Satellite Data"}
+              ? copy.fetchingSatelliteButton
+              : copy.fetchSatelliteButton}
           </button>
         </div>
       </div>
@@ -350,159 +330,37 @@ export default function VegetationIntelligenceSection({
         </div>
       )}
 
-      {/* Satellite Service Status Banner */}
-      {effectiveProvider && (
-        <div
-          className={`mt-4 rounded-lg border px-4 py-3 text-xs ${
-            hasRealObservations || effectiveProvider.enabled
-              ? "border-forest-700/30 bg-forest-100 text-forest-950"
-              : "border-warm-200 bg-warm-100 text-forest-900"
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold">
-              {hasRealObservations && latestRealObservation
-                ? `Satellite imagery available — latest observation: ${latestRealObservation.observation_date}`
-                : effectiveProvider.enabled
-                  ? "Satellite Service Connected"
-                  : "Live Satellite Feed Not Connected"}
-            </span>
-            <span className="rounded bg-white px-2 py-0.5 text-[11px] font-medium text-forest-800">
-              {hasRealObservations
-                ? "REAL SATELLITE DATA"
-                : effectiveProvider.enabled
-                  ? "Real Satellite Mode"
-                  : "Demo Observations Only"}
-            </span>
-          </div>
-          <p className="mt-1 text-forest-800">
-            {hasRealObservations
-              ? "Satellite imagery is collected periodically on satellite pass dates (not continuously live), with cloud quality filtering."
-              : effectiveProvider.enabled
-                ? "Satellite observations use recorded pass dates and cloud quality filtering."
-                : "Real satellite imagery is not connected yet. Any sample readings shown below are clearly marked as DEMO DATA and are not real satellite measurements."}
-          </p>
-        </div>
-      )}
-
       {!selectedField ? (
-        <div className="mt-5 rounded-xl border border-dashed border-warm-200 bg-warm-50 p-6 text-center">
-          <p className="text-sm font-medium text-forest-900">
-            Select or register a field above to view vegetation observations.
-          </p>
-          <p className="mt-1 text-xs text-forest-700">
-            Observations are linked to each registered field boundary.
-          </p>
+        <div className="mt-5 rounded-xl border border-dashed border-warm-200 bg-warm-50 p-6 text-center text-sm text-forest-800">
+          {copy.selectFieldForHistory}
         </div>
       ) : loading ? (
         <p className="mt-5 text-xs text-forest-700">
-          Loading vegetation observations for {selectedField.name}...
+          {copy.loadingHistory(selectedField.name)}
         </p>
       ) : error ? (
         <div className="mt-5 rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-900">
-          <p className="font-semibold">Observations Unavailable</p>
+          <p className="font-semibold">{copy.historyUnavailableTitle}</p>
           <p className="mt-1">{error}</p>
         </div>
       ) : obsData ? (
-        <div className="mt-5 space-y-5">
-          {/* Latest Observation Summary */}
-          {latest && (
-            <div className="grid gap-4 sm:grid-cols-4">
-              <div className="agri-surface-forest rounded-2xl p-4 text-warm-50">
-                <p className="text-[11px] font-medium uppercase tracking-wide text-limeaccent-400">
-                  Latest Observation Date
-                </p>
-                <p className="mt-1.5 text-xl font-bold">
-                  {latest.observation_date}
-                </p>
-                <p className="mt-1 text-[11px] text-sage-200">
-                  Recorded date (not live)
-                </p>
-              </div>
-
-              <div className="agri-sage-inset rounded-2xl p-4">
-                <p className="text-[11px] font-medium uppercase tracking-wide text-forest-700">
-                  Average NDVI
-                </p>
-                <p className="mt-1.5 text-xl font-bold text-forest-950">
-                  {formatNdvi(latest.ndvi_avg)}
-                </p>
-                <p className="mt-1 text-[11px] text-forest-700">
-                  {latest.ndvi_min !== null && latest.ndvi_max !== null
-                    ? `Range: ${latest.ndvi_min.toFixed(2)} – ${latest.ndvi_max.toFixed(2)}`
-                    : getNdviBadgeLabel(latest.ndvi_avg)}
-                </p>
-              </div>
-
-              <div className="agri-earth-inset rounded-2xl p-4">
-                <p className="text-[11px] font-medium uppercase tracking-wide text-forest-700">
-                  Cloud / Data Quality
-                </p>
-                <p className="mt-1.5 text-sm font-semibold text-forest-950">
-                  {latest.data_quality ?? "Not reported"}
-                </p>
-                <p className="mt-1 text-[11px] text-forest-700">
-                  {latest.cloud_cover_pct !== null
-                    ? `Cloud cover: ${latest.cloud_cover_pct.toFixed(1)}%`
-                    : "Cloud percentage unavailable"}
-                </p>
-              </div>
-
-              <div className="agri-sage-inset rounded-2xl p-4">
-                <p className="text-[11px] font-medium uppercase tracking-wide text-forest-700">
-                  Source &amp; Status
-                </p>
-                <p className="mt-1.5 text-xs font-semibold text-forest-950">
-                  {latest.source}
-                </p>
-                <p className="mt-1.5">
-                  <span
-                    className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                      latest.is_demo
-                        ? "bg-limeaccent-400 text-forest-950"
-                        : "bg-forest-100 text-forest-900"
-                    }`}
-                  >
-                    {latest.is_demo ? "DEMO DATA" : "REAL SATELLITE DATA"}
-                  </span>
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* Farmer-friendly Vegetation Condition Explanation */}
-          {latest && (
-            <div className="rounded-xl border border-limeaccent-500/40 bg-limeaccent-100/60 p-4 text-forest-950">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-semibold uppercase tracking-wide text-forest-900">
-                  What this observation shows ({latest.observation_date})
-                </p>
-                <span className="rounded-full bg-forest-900 px-2.5 py-0.5 text-[11px] font-semibold text-limeaccent-400">
-                  {getNdviBadgeLabel(latest.ndvi_avg)}
-                </span>
-              </div>
-              <p className="mt-1.5 text-sm text-forest-950">
-                {latest.condition_summary}
-              </p>
-            </div>
-          )}
-
-          {/* Observation History / Trend */}
+        <div className="mt-5 space-y-4">
+          {/* Compact Observation Timeline */}
           <div>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-forest-900">
-                Observation History &amp; Greenness Trend ({obsData.field_name})
-              </h3>
+              <span className="text-xs font-semibold text-forest-800">
+                {obsData.field_name}
+              </span>
               <span className="text-xs text-forest-700">
-                Sorted newest to oldest
+                {copy.sortedNewestLabel}
               </span>
             </div>
 
             <div className="space-y-2.5">
-              {obsData.observations.map((obs) => (
+              {historySelection.observations.map((obs) => (
                 <div
                   key={obs.id}
-                  className="rounded-lg border border-warm-200 bg-warm-50 p-3.5"
+                  className="rounded-xl border border-warm-200 bg-warm-50 p-3.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -516,32 +374,16 @@ export default function VegetationIntelligenceSection({
                             : "bg-forest-900 text-warm-50"
                         }`}
                       >
-                        {obs.is_demo ? "DEMO DATA" : "Real / Calculated"}
-                      </span>
-                      <span className="text-xs text-forest-700">
-                        {obs.source}
+                        {obs.is_demo ? copy.demoBadge : copy.realBadge}
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-forest-800">
-                      <span>
-                        NDVI:{" "}
-                        <strong className="text-forest-950">
-                          {formatNdvi(obs.ndvi_avg)}
-                        </strong>
-                      </span>
-                      {obs.cloud_cover_pct !== null && (
-                        <span>Cloud: {obs.cloud_cover_pct.toFixed(1)}%</span>
-                      )}
-                      {obs.data_quality && (
-                        <span className="rounded bg-white px-2 py-0.5 text-[11px] font-medium text-forest-800">
-                          {obs.data_quality}
-                        </span>
-                      )}
-                    </div>
+                    <span className="text-xs font-semibold text-forest-950">
+                      {getLocalizedGreennessLabel(obs.ndvi_avg, language)}
+                    </span>
                   </div>
 
-                  {/* Simple NDVI greenness bar */}
+                  {/* Simple Greenness Bar */}
                   <div className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full bg-warm-200">
                     <div
                       className={`agri-ndvi-bar-fill h-full rounded-full ${
@@ -554,36 +396,68 @@ export default function VegetationIntelligenceSection({
                       style={{ width: getNdviBarWidth(obs.ndvi_avg) }}
                     />
                   </div>
-
-                  <p className="mt-2 text-xs text-forest-800">
-                    {obs.condition_summary}
-                  </p>
                 </div>
               ))}
             </div>
           </div>
 
-          {/* NDVI Time-Series Chart */}
-          <NdviTimeSeriesChart observations={obsData.observations} />
+          {/* Expandable Detailed Chart & Technical Metrics */}
+          <div>
+            <button
+              type="button"
+              aria-expanded={showDetailedMetrics}
+              onClick={() => setShowDetailedMetrics((prev) => !prev)}
+              className="min-h-[44px] rounded-xl border border-warm-300 bg-white px-4 py-2.5 text-xs font-semibold text-forest-900 hover:bg-warm-100"
+            >
+              {showDetailedMetrics
+                ? copy.hideChartAndMetrics
+                : copy.showChartAndMetrics}
+            </button>
 
-          {/* Simple Hindi/Hinglish NDVI Explanation */}
-          <div className="rounded-xl border border-warm-200 bg-warm-50 px-4 py-3 text-xs text-forest-900">
-            <p className="font-semibold">
-              NDVI kya hai? (सरल जानकारी):
-            </p>
-            <p className="mt-1 text-forest-800">
-              NDVI satellite se dikhne wali khet ki hariyali (vegetation
-              greenness) ka ek number hai (0 se 1 ke beech). Zyada number ka
-              matlab khet mein hariyali zyada hai, aur kam number ka matlab
-              hariyali kam hai. Yeh kisi bimari ya fasal ki final halat ki
-              pakki jaanch nahi hai — khet mein jaakar khud dekhna zaroori hai.
-            </p>
-          </div>
+            {showDetailedMetrics && (
+              <div className="mt-4 space-y-4">
+                <NdviTimeSeriesChart
+                  observations={historySelection.chartObservations}
+                  title={copy.chartTitle}
+                  realLegend={copy.chartRealLegend}
+                  demoLegend={copy.chartDemoLegend}
+                />
 
-          {/* Accuracy & Safety Disclaimer */}
-          <div className="rounded-lg border border-warm-200 bg-warm-100 px-4 py-3 text-xs text-forest-900">
-            <strong>Important Interpretation Note:</strong>{" "}
-            {obsData.safety_disclaimer}
+                <div className="space-y-2">
+                  {historySelection.observations.map((obs) => (
+                    <div
+                      key={`${obs.id}-tech`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warm-200 bg-warm-50 px-3 py-2 text-xs text-forest-800"
+                    >
+                      <span className="font-mono font-semibold text-forest-900">
+                        {obs.observation_date}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span>
+                          NDVI:{" "}
+                          <strong className="text-forest-950">
+                            {formatNdvi(obs.ndvi_avg)}
+                          </strong>
+                        </span>
+                        {obs.cloud_cover_pct !== null && (
+                          <span>
+                            {copy.cloudLabel} {obs.cloud_cover_pct.toFixed(1)}%
+                          </span>
+                        )}
+                        <span className="text-forest-700">{obs.source}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="rounded-xl border border-warm-200 bg-warm-50 px-4 py-3 text-xs text-forest-900">
+                  <p className="font-semibold">{copy.whatIsNdviHeading}</p>
+                  <p className="mt-1 leading-relaxed text-forest-800">
+                    {copy.whatIsNdviBody}
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       ) : null}

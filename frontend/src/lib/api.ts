@@ -389,6 +389,25 @@ export async function transcribeVoiceAudio(
   return parseResponse<VoiceTranscribeResponse>(res);
 }
 
+export async function synthesizeVoiceAudio(
+  text: string,
+  language: PreferredLanguage
+): Promise<Blob> {
+  const res = await fetch(`${API_URL}/api/voice/synthesize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, language }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(
+      (body && typeof body.detail === "string" && body.detail) ||
+        `Voice synthesis failed with status ${res.status}`
+    );
+  }
+  return res.blob();
+}
+
 export async function queryAssistant(payload: {
   farmer_id: string;
   field_id: string | null;

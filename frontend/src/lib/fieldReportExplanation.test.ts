@@ -87,3 +87,21 @@ test("marks demo data clearly in summary and voice text", () => {
   assert.ok(res.summary.includes("DEMO DATA"));
   assert.ok(res.voiceText.includes("DEMO DATA"));
 });
+
+test("supports Hinglish and English explanations while preserving conservative threshold", () => {
+  const hinglish = buildFarmerFriendlyExplanation(
+    makeReport({ ndvi_change_abs: 0.05 }),
+    "Hinglish"
+  );
+  assert.equal(hinglish.category, "increased");
+  assert.equal(hinglish.trendLabel, "Hariyali badhi");
+  assert.ok(!hinglish.voiceText.includes("NDVI"));
+
+  const english = buildFarmerFriendlyExplanation(
+    makeReport({ ndvi_change_abs: -0.05 }),
+    "English"
+  );
+  assert.equal(english.category, "decreased");
+  assert.equal(english.trendLabel, "Greenness decreased");
+  assert.ok(!english.voiceText.includes("NDVI"));
+});

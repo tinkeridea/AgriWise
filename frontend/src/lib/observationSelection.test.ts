@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import type { FieldObservation } from "./api";
-import { selectPrimaryObservation } from "./observationSelection";
+import {
+  selectHistoryObservations,
+  selectPrimaryObservation,
+} from "./observationSelection";
 
 function makeObs(
   overrides: Partial<FieldObservation> & {
@@ -70,4 +75,57 @@ test("selects 2026-11-24 real Sentinel-2 over 2026-11-25 demo and pairs with 202
   assert.equal(selected.previous?.observation_date, "2026-11-11");
   assert.equal(selected.previous?.ndvi_avg, 0.1976);
   assert.equal(selected.previous?.is_demo, false);
+});
+
+test("selectHistoryObservations prioritizes real records over demo, handles duplicate dates, and excludes null NDVI", () => {
+  const obs = [
+    makeObs({ id: "demo-1125", observation_date: "2026-11-25", is_demo: true, ndvi_avg: 0.58 }),
+    makeObs({ id: "real-1124", observation_date: "2026-11-24", is_demo: false, ndvi_avg: 0.1881 }),
+    makeObs({ id: "demo-1118", observation_date: "2026-11-18", is_demo: true, ndvi_avg: 0.51 }),
+    makeObs({ id: "real-1111", observation_date: "2026-11-11", is_demo: false, ndvi_avg: 0.1976 }),
+    makeObs({ id: "demo-1111-null", observation_date: "2026-11-11", is_demo: true, ndvi_avg: null }),
+    makeObs({ id: "real-1109", observation_date: "2026-11-09", is_demo: false, ndvi_avg: 0.1378 }),
+    makeObs({ id: "real-1104", observation_date: "2026-11-04", is_demo: false, ndvi_avg: 0.2239 }),
+    makeObs({ id: "demo-1104", observation_date: "2026-11-04", is_demo: true, ndvi_avg: 0.38 }),
+    makeObs({ id: "real-null", observation_date: "2026-11-01", is_demo: false, ndvi_avg: null }),
+  ];
+
+  const history = selectHistoryObservations(obs);
+  assert.equal(history.isDemo, false);
+  assert.deepEqual(
+    history.observations.map((o) => o.id),
+    ["real-1124", "real-1111", "real-1109", "real-1104"]
+  );
+  assert.ok(history.observations.every((o) => !o.is_demo && o.ndvi_avg !== null));
+  assert.deepEqual(
+    history.chartObservations.map((o) => o.id),
+    ["real-1124", "real-1111", "real-1109", "real-1104"]
+  );
+  assert.ok(history.chartObservations.every((o) => !o.is_demo));
+});
+
+test("selectHistoryObservations falls back to valid demo observations when no real observations exist", () => {
+  const obs = [
+    makeObs({ id: "demo-1125", observation_date: "2026-11-25", is_demo: true, ndvi_avg: 0.58 }),
+    makeObs({ id: "demo-1118", observation_date: "2026-11-18", is_demo: true, ndvi_avg: 0.51 }),
+    makeObs({ id: "demo-1111-null", observation_date: "2026-11-11", is_demo: true, ndvi_avg: null }),
+  ];
+
+  const history = selectHistoryObservations(obs);
+  assert.equal(history.isDemo, true);
+  assert.deepEqual(
+    history.observations.map((o) => o.id),
+    ["demo-1125", "demo-1118"]
+  );
+  assert.ok(history.chartObservations.every((o) => o.is_demo && o.ndvi_avg !== null));
+});
+
+test("DashboardClient provides pb-28 mobile bottom clearance above fixed mobile navigation", () => {
+  const dashboardPath = path.resolve(
+    import.meta.dirname,
+    "../components/DashboardClient.tsx"
+  );
+  const src = fs.readFileSync(dashboardPath, "utf8");
+  assert.match(src, /className="relative min-h-screen pb-28 text-forest-900 sm:pb-10"/);
+  assert.match(src, /aria-label="Mobile bottom navigation"/);
 });

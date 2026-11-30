@@ -18,17 +18,24 @@ import {
   extractSpeechResults,
   finalizeSessionTranscript,
   getRecognitionLocale,
-  getSpeechSynthesisLocale,
   mapSpeechError,
-  type HinglishRecognitionLocale,
+  resolveInitialQuestionDraft,
   type SpeechResultListLike,
 } from "@/lib/speechRecognition";
+import { getVoiceCopy } from "@/lib/voiceLocalization";
+import {
+  cleanMarkdownMarkers,
+  VoicePlaybackController,
+} from "@/lib/voicePlayback";
 
 interface VoiceAssistantSectionProps {
   activeFarmer: FarmerProfile | null;
   fields: FieldRecord[];
   selectedFieldId: string | null;
   onSelectFieldId: (fieldId: string) => void;
+  onLanguageChange?: (language: PreferredLanguage) => void;
+  initialQuestion?: string | null;
+  onConsumeInitialQuestion?: () => void;
   isFullScreen?: boolean;
   onToggleFullScreen?: () => void;
 }
@@ -67,25 +74,10 @@ interface BrowserSpeechRecognition {
 
 type SpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
 
-const LANGUAGES: PreferredLanguage[] = ["Hindi", "Hinglish", "English"];
-
-const SAMPLE_QUESTIONS: Array<{ label: string; text: string }> = [
-  {
-    label: "Hinglish Update",
-    text: "Mere khet ka latest update kya hai?",
-  },
-  {
-    label: "Latest NDVI",
-    text: "What is the latest NDVI of my field?",
-  },
-  {
-    label: "Change Since Last",
-    text: "Pichhle observation se kya change hua?",
-  },
-  {
-    label: "Condition Summary",
-    text: "Explain my field's vegetation condition.",
-  },
+const LANGUAGE_OPTIONS: Array<{ value: PreferredLanguage; label: string }> = [
+  { value: "Hindi", label: "हिंदी" },
+  { value: "Hinglish", label: "Hinglish" },
+  { value: "English", label: "English" },
 ];
 
 function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
@@ -102,25 +94,23 @@ export default function VoiceAssistantSection({
   fields,
   selectedFieldId,
   onSelectFieldId,
+  onLanguageChange,
+  initialQuestion,
+  onConsumeInitialQuestion,
   isFullScreen = false,
   onToggleFullScreen,
 }: VoiceAssistantSectionProps) {
   const [mounted, setMounted] = useState(false);
-  const [language, setLanguage] = useState<PreferredLanguage>("Hinglish");
-  const [hinglishLocale, setHinglishLocale] =
-    useState<HinglishRecognitionLocale>("hi-IN");
-  const [languageInitializedForFarmer, setLanguageInitializedForFarmer] =
-    useState<string | null>(null);
 
   const [assistantStatus, setAssistantStatus] =
     useState<AssistantStatusResponse | null>(null);
-  const [statusError, setStatusError] = useState<string | null>(null);
 
   const [sttSupported, setSttSupported] = useState<boolean>(false);
   const [ttsSupported, setTtsSupported] = useState<boolean>(false);
 
   const [flowState, setFlowState] = useState<VoiceFlowState>("idle");
   const [transcript, setTranscript] = useState<string>("");
+  const [transcriptReady, setTranscriptReady] = useState<boolean>(false);
   const [liveSessionFinal, setLiveSessionFinal] = useState<string>("");
   const [liveSessionInterim, setLiveSessionInterim] = useState<string>("");
   const [saveConsent, setSaveConsent] = useState<boolean>(false);
@@ -131,8 +121,13 @@ export default function VoiceAssistantSection({
     context?: GroundedContextSummary;
   } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
+  const [ttsLoading, setTtsLoading] = useState<boolean>(false);
+  const [hasPlayedAudio, setHasPlayedAudio] = useState<boolean>(false);
+  const [ttsError, setTtsError] = useState<string | null>(null);
+  const [showTechnicalDetails, setShowTechnicalDetails] =
+    useState<boolean>(false);
+  const [playbackController] = useState(() => new VoicePlaybackController());
 
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -144,14 +139,20 @@ export default function VoiceAssistantSection({
   const userStoppedRef = useRef<boolean>(false);
   const sessionHadErrorRef = useRef<boolean>(false);
   const sessionCommittedRef = useRef<boolean>(false);
+  const wasSamplePrefilledRef = useRef<boolean>(false);
+  const responsePanelRef = useRef<HTMLDivElement | null>(null);
+
+  const language: PreferredLanguage =
+    activeFarmer?.preferred_language ?? "Hinglish";
+  const copy = getVoiceCopy(language);
 
   const selectedField =
     fields.find((f) => f.id === selectedFieldId) ?? fields[0] ?? null;
+  const selectedFieldLabel = selectedField
+    ? `${selectedField.name} (${selectedField.crop_name})`
+    : null;
 
-  const activeRecognitionLocale = getRecognitionLocale(
-    language,
-    hinglishLocale
-  );
+  const activeRecognitionLocale = getRecognitionLocale(language, "hi-IN");
 
   useEffect(() => {
     setMounted(true);
@@ -160,9 +161,7 @@ export default function VoiceAssistantSection({
       typeof MediaRecorder !== "undefined" &&
       Boolean(navigator.mediaDevices?.getUserMedia);
     setSttSupported(getSpeechRecognitionCtor() !== null || hasMediaRecorder);
-    setTtsSupported(
-      typeof window !== "undefined" && "speechSynthesis" in window
-    );
+    setTtsSupported(true);
   }, []);
 
   useEffect(() => {
@@ -176,24 +175,12 @@ export default function VoiceAssistantSection({
     return undefined;
   }, [isFullScreen]);
 
-  useEffect(() => {
-    if (activeFarmer && languageInitializedForFarmer !== activeFarmer.id) {
-      setLanguage(activeFarmer.preferred_language);
-      setLanguageInitializedForFarmer(activeFarmer.id);
-    }
-  }, [activeFarmer, languageInitializedForFarmer]);
-
   const loadStatus = useCallback(async () => {
-    setStatusError(null);
     try {
       const data = await getAssistantStatus();
       setAssistantStatus(data);
-    } catch (err) {
-      setStatusError(
-        err instanceof Error
-          ? err.message
-          : "Unable to check assistant provider status."
-      );
+    } catch {
+      // Status check failure is handled gracefully via queryAssistant 503 fallback.
     }
   }, []);
 
@@ -234,37 +221,37 @@ export default function VoiceAssistantSection({
   }, []);
 
   const stopSpeaking = useCallback(() => {
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
+    playbackController.stop();
+    setTtsLoading(false);
     setIsSpeaking(false);
-  }, []);
+  }, [playbackController]);
 
   const speakText = useCallback(
     (text: string, lang: PreferredLanguage) => {
-      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-        return;
-      }
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      const targetLang = getSpeechSynthesisLocale(lang);
-      utterance.lang = targetLang;
-      const voices = window.speechSynthesis.getVoices();
-      const matched =
-        voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ??
-        voices.find((v) =>
-          v.lang.toLowerCase().startsWith(targetLang.split("-")[0])
-        );
-      if (matched) {
-        utterance.voice = matched;
-      }
-      utterance.onstart = () => setIsSpeaking(true);
-      utterance.onend = () => setIsSpeaking(false);
-      utterance.onerror = () => setIsSpeaking(false);
-      setIsSpeaking(true);
-      window.speechSynthesis.speak(utterance);
+      if (!text.trim()) return;
+      setTtsError(null);
+      void playbackController.play(text, lang, {
+        onLoading: () => {
+          setTtsLoading(true);
+          setIsSpeaking(false);
+        },
+        onStart: () => {
+          setTtsLoading(false);
+          setIsSpeaking(true);
+          setHasPlayedAudio(true);
+        },
+        onEnd: () => {
+          setTtsLoading(false);
+          setIsSpeaking(false);
+        },
+        onError: (msg) => {
+          setTtsLoading(false);
+          setIsSpeaking(false);
+          setTtsError(msg);
+        },
+      });
     },
-    []
+    [playbackController]
   );
 
   useEffect(() => {
@@ -273,6 +260,42 @@ export default function VoiceAssistantSection({
       stopSpeaking();
     };
   }, [cleanupRecognition, stopSpeaking]);
+
+  useEffect(() => {
+    const incoming = initialQuestion?.trim() ?? "";
+    if (!incoming) return;
+    if (
+      flowState === "listening" ||
+      flowState === "requesting_permission" ||
+      flowState === "transcribing" ||
+      flowState === "processing"
+    ) {
+      return;
+    }
+
+    const nextDraft = resolveInitialQuestionDraft(
+      transcript,
+      wasSamplePrefilledRef.current,
+      incoming
+    );
+    if (nextDraft) {
+      stopSpeaking();
+      setErrorMessage(null);
+      setUnavailableInfo(null);
+      setTranscript(nextDraft);
+      wasSamplePrefilledRef.current = true;
+      sessionCommittedRef.current = true;
+      setFlowState("idle");
+      setTranscriptReady(true);
+    }
+    onConsumeInitialQuestion?.();
+  }, [
+    initialQuestion,
+    onConsumeInitialQuestion,
+    flowState,
+    transcript,
+    stopSpeaking,
+  ]);
 
   const canUseGeminiTranscribe =
     Boolean(assistantStatus?.speech.gemini_transcribe_enabled) &&
@@ -306,7 +329,7 @@ export default function VoiceAssistantSection({
       recorder.onerror = () => {
         stopMediaStream();
         setFlowState("error");
-        setErrorMessage("Audio recording failed. Please retry or type your question.");
+        setErrorMessage(copy.recordingFailedError);
       };
 
       recorder.onstop = async () => {
@@ -317,7 +340,7 @@ export default function VoiceAssistantSection({
 
         if (audioBlob.size === 0) {
           setFlowState("error");
-          setErrorMessage("No audio was captured. Please tap the mic and speak again.");
+          setErrorMessage(copy.noAudioCapturedError);
           return;
         }
 
@@ -326,16 +349,11 @@ export default function VoiceAssistantSection({
         try {
           const result = await transcribeVoiceAudio(audioBlob, language);
           setTranscript(result.transcript);
-          setDetectedLanguage(result.detected_language);
           sessionCommittedRef.current = true;
           await submitQuestionText(result.transcript);
-        } catch (err) {
+        } catch {
           setFlowState("error");
-          setErrorMessage(
-            err instanceof Error
-              ? `${err.message} You can retry or edit your question below.`
-              : "Gemini transcription failed. Please retry or type your question."
-          );
+          setErrorMessage(copy.transcriptionFailedError);
         }
       };
 
@@ -344,16 +362,15 @@ export default function VoiceAssistantSection({
     } catch {
       stopMediaStream();
       setFlowState("error");
-      setErrorMessage(
-        "Microphone access is blocked or unavailable. Allow microphone permission or type your question below."
-      );
+      setErrorMessage(copy.micBlockedError);
     }
   }
 
   async function startListening() {
     setErrorMessage(null);
     setUnavailableInfo(null);
-    setDetectedLanguage(null);
+    setTranscriptReady(false);
+    wasSamplePrefilledRef.current = false;
     stopSpeaking();
     cleanupRecognition(true);
 
@@ -365,9 +382,7 @@ export default function VoiceAssistantSection({
     const SpeechCtor = getSpeechRecognitionCtor();
     if (!SpeechCtor) {
       setFlowState("error");
-      setErrorMessage(
-        "Voice recognition is not supported in this browser. Please use Chrome or Edge, or type your question in the transcript box below."
-      );
+      setErrorMessage(copy.browserUnsupportedError);
       return;
     }
 
@@ -380,7 +395,7 @@ export default function VoiceAssistantSection({
         if (permStatus.state === "denied") {
           setFlowState("error");
           setErrorMessage(
-            mapSpeechError("not-allowed", Boolean(transcript.trim()))
+            mapSpeechError("not-allowed", Boolean(transcript.trim()), language)
           );
           return;
         }
@@ -425,13 +440,16 @@ export default function VoiceAssistantSection({
         }
         sessionHadErrorRef.current = true;
         setFlowState("error");
-        setErrorMessage(mapSpeechError(event.error, Boolean(committed.trim())));
+        setErrorMessage(
+          mapSpeechError(event.error, Boolean(committed.trim()), language)
+        );
       };
 
       recognition.onend = () => {
-        commitSessionTranscript();
+        const committed = commitSessionTranscript();
         cleanupRecognition(false);
         if (!sessionHadErrorRef.current) {
+          setTranscriptReady(Boolean(committed.trim()));
           setFlowState((prev) =>
             prev === "listening" || prev === "requesting_permission"
               ? "idle"
@@ -446,9 +464,7 @@ export default function VoiceAssistantSection({
     } catch {
       cleanupRecognition(true);
       setFlowState("error");
-      setErrorMessage(
-        "Failed to start browser speech recognition. Please retry or type your question below."
-      );
+      setErrorMessage(copy.browserStartFailedError);
     }
   }
 
@@ -461,12 +477,13 @@ export default function VoiceAssistantSection({
       mediaRecorderRef.current.stop();
       return;
     }
-    commitSessionTranscript();
+    const committed = commitSessionTranscript();
     try {
       recognitionRef.current?.stop();
     } catch {
       cleanupRecognition(false);
     }
+    setTranscriptReady(Boolean(committed.trim()));
     setFlowState("idle");
   }
 
@@ -475,19 +492,32 @@ export default function VoiceAssistantSection({
     startListening();
   }
 
+  function scrollResponseIntoViewOnMobile() {
+    if (typeof window === "undefined" || window.innerWidth >= 1024) return;
+    window.requestAnimationFrame(() => {
+      responsePanelRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    });
+  }
+
   async function submitQuestionText(rawQuestion: string) {
     if (!activeFarmer) return;
     const cleanQuestion = rawQuestion.trim();
     if (!cleanQuestion) {
       setFlowState("error");
-      setErrorMessage("Speak or enter a question before submitting.");
+      setErrorMessage(copy.emptyQuestionError);
       return;
     }
 
     setFlowState("processing");
+    setTranscriptReady(false);
+    wasSamplePrefilledRef.current = false;
     setErrorMessage(null);
     setUnavailableInfo(null);
     setResponse(null);
+    setHasPlayedAudio(false);
     stopSpeaking();
 
     try {
@@ -500,6 +530,7 @@ export default function VoiceAssistantSection({
       });
       setResponse(result);
       setFlowState("success");
+      scrollResponseIntoViewOnMobile();
       if (ttsSupported) {
         speakText(result.answer, language);
       }
@@ -512,12 +543,9 @@ export default function VoiceAssistantSection({
         });
       } else {
         setFlowState("error");
-        setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : "Network error while contacting AgriWise assistant."
-        );
+        setErrorMessage(copy.networkError);
       }
+      scrollResponseIntoViewOnMobile();
     }
   }
 
@@ -551,52 +579,68 @@ export default function VoiceAssistantSection({
         )
       : transcript;
 
+  const isBusyMicFlow =
+    flowState === "requesting_permission" ||
+    flowState === "transcribing" ||
+    flowState === "processing";
+
+  const showTranscriptReady =
+    flowState === "idle" &&
+    transcriptReady &&
+    Boolean(transcript.trim()) &&
+    !isBusyMicFlow &&
+    !ttsLoading &&
+    !isSpeaking &&
+    !(errorMessage || unavailableInfo);
+
   const voiceStageHeadline =
     flowState === "requesting_permission"
-      ? "Checking microphone permission..."
+      ? copy.stagePermissionHeadline
       : flowState === "listening"
-        ? canUseGeminiTranscribe
-          ? "Recording audio..."
-          : "I'm listening..."
-        : flowState === "transcribing"
-          ? "Transcribing with Gemini 3.5..."
-          : flowState === "processing"
-            ? "Understanding your question..."
+        ? copy.stageListeningHeadline
+        : flowState === "transcribing" || flowState === "processing"
+          ? copy.stageProcessingHeadline
+          : ttsLoading
+            ? copy.stagePreparingAudioHeadline
             : isSpeaking
-              ? "AgriWise is responding..."
+              ? copy.stageSpeakingHeadline
               : flowState === "error" && (errorMessage || unavailableInfo)
-                ? "Something needs attention"
-                : "Tap the microphone to ask AgriWise";
+                ? copy.stageErrorHeadline
+                : showTranscriptReady
+                  ? copy.stageTranscriptReadyHeadline
+                  : copy.stageIdleHeadline;
 
   const voiceStageSubtitle =
-    flowState === "listening"
-      ? canUseGeminiTranscribe
-        ? `Recording in ${language}. Tap Stop when you finish speaking to transcribe with Gemini 3.5.`
-        : `Listening in ${language} (${activeRecognitionLocale}). Tap Stop when you finish speaking.`
-      : flowState === "transcribing"
-        ? "Converting speech to Hindi/Hinglish text via Gemini 3.5 Transcribe..."
-        : flowState === "processing"
-          ? `Checking ${selectedField ? selectedField.name : "your farm"} observations...`
-          : isSpeaking
-            ? "Reading your field update aloud. Tap Stop Speech anytime."
-            : selectedField
-              ? `Active field: ${selectedField.name} (${selectedField.crop_name}) · ${language} (${activeRecognitionLocale})`
-              : `Language: ${language} (${activeRecognitionLocale})`;
+    flowState === "requesting_permission"
+      ? copy.stagePermissionSubtitle
+      : flowState === "listening"
+        ? copy.stageListeningSubtitle
+        : flowState === "transcribing" || flowState === "processing"
+          ? copy.stageProcessingSubtitle(selectedFieldLabel)
+          : ttsLoading
+            ? copy.stagePreparingAudioSubtitle
+            : isSpeaking
+              ? copy.stageSpeakingSubtitle
+              : flowState === "error" && (errorMessage || unavailableInfo)
+                ? copy.stageErrorSubtitle
+                : showTranscriptReady
+                  ? copy.stageTranscriptReadySubtitle
+                  : copy.stageIdleSubtitle(selectedFieldLabel);
 
   const assistantContent = (
     <div
       className={
         isFullScreen
-          ? "flex min-h-[100dvh] w-full flex-col bg-gradient-to-b from-forest-950 via-forest-900 to-forest-950 text-warm-50"
-          : "agri-surface-ivory agri-card-enter rounded-3xl p-5 sm:p-7"
+          ? "flex min-h-[100dvh] w-full flex-col overflow-x-hidden bg-gradient-to-b from-forest-950 via-forest-900 to-forest-950 text-warm-50"
+          : "agri-surface-ivory agri-card-enter overflow-x-hidden rounded-3xl p-4 sm:p-7"
       }
     >
-      {/* Top Bar (Language, Field & Full-Screen Exit/Enter) */}
+      {/* Top Bar (Field & Full-Screen Toggle; Language Switcher in Full-Screen) */}
       <header
         className={
           isFullScreen
-            ? "border-b border-white/10 bg-forest-950/75 px-4 py-3.5 backdrop-blur-md sm:px-8"
-            : "flex flex-wrap items-center justify-between gap-4 border-b border-warm-200/80 pb-4"
+            ? "border-b border-white/10 bg-forest-950/75 px-4 py-3 backdrop-blur-md sm:px-8"
+            : "flex flex-wrap items-center justify-between gap-3 border-b border-warm-200/80 pb-3.5"
         }
       >
         <div
@@ -606,75 +650,65 @@ export default function VoiceAssistantSection({
               : "flex w-full flex-wrap items-center justify-between gap-3"
           }
         >
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-limeaccent-400 text-xs font-bold text-forest-950 shadow-sm">
               AW
             </div>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2
-                  className={`text-base font-bold ${
-                    isFullScreen ? "text-warm-50" : "text-forest-950"
-                  }`}
-                >
-                  Ask AgriWise
-                </h2>
-                <span className="rounded-full bg-limeaccent-400 px-2.5 py-0.5 text-[11px] font-bold text-forest-950">
-                  {language}
-                </span>
-              </div>
+            <div className="min-w-0">
+              <h2
+                className={`truncate text-base font-bold ${
+                  isFullScreen ? "text-warm-50" : "text-forest-950"
+                }`}
+              >
+                {copy.headerTitle}
+              </h2>
               <p
                 className={`text-xs ${
                   isFullScreen ? "text-sage-200" : "text-forest-700"
                 }`}
               >
-                Voice-first guidance grounded in your field observations
+                {copy.headerSubtitle}
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Language Selection */}
-            <div
-              role="group"
-              aria-label="Assistant language"
-              className={
-                isFullScreen
-                  ? "inline-flex rounded-xl border border-white/15 bg-forest-900/90 p-0.5"
-                  : "inline-flex rounded-xl border border-warm-300 bg-warm-50 p-0.5"
-              }
-            >
-              {LANGUAGES.map((lang) => (
-                <button
-                  key={lang}
-                  type="button"
-                  disabled={flowState === "listening"}
-                  onClick={() => setLanguage(lang)}
-                  className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                    language === lang
-                      ? isFullScreen
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+            {/* Language Switcher shown in Full-Screen mode (synced with Dashboard header) */}
+            {isFullScreen && onLanguageChange && (
+              <div
+                role="group"
+                aria-label={copy.languageAriaLabel}
+                className="inline-flex rounded-xl border border-white/15 bg-forest-900/90 p-0.5"
+              >
+                {LANGUAGE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={language === opt.value}
+                    disabled={flowState === "listening"}
+                    onClick={() => onLanguageChange(opt.value)}
+                    className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                      language === opt.value
                         ? "bg-limeaccent-400 text-forest-950"
-                        : "bg-forest-900 text-warm-50"
-                      : isFullScreen
-                        ? "text-sage-100 hover:bg-forest-800"
-                        : "text-forest-800 hover:bg-warm-100"
-                  } disabled:opacity-60`}
-                >
-                  {lang}
-                </button>
-              ))}
-            </div>
+                        : "text-sage-100 hover:bg-forest-800"
+                    } disabled:opacity-60`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {/* Active Field Selection */}
             {fields.length > 0 && (
               <select
-                aria-label="Field for voice assistant"
+                aria-label={copy.fieldAriaLabel}
                 value={selectedField?.id ?? ""}
                 onChange={(e) => onSelectFieldId(e.target.value)}
                 className={
                   isFullScreen
-                    ? "rounded-xl border border-white/15 bg-forest-900/90 px-3 py-1.5 text-xs font-semibold text-warm-50 focus:border-limeaccent-400 focus:outline-none"
-                    : "rounded-xl border border-warm-300 bg-warm-50 px-3 py-1.5 text-xs font-semibold text-forest-900 focus:border-forest-700 focus:outline-none"
+                    ? "min-h-[44px] max-w-full flex-1 rounded-xl border border-white/15 bg-forest-900/90 px-3 py-2 text-xs font-semibold text-warm-50 focus:border-limeaccent-400 focus:outline-none sm:flex-initial"
+                    : "min-h-[44px] max-w-full flex-1 rounded-xl border border-warm-300 bg-warm-50 px-3 py-2 text-xs font-semibold text-forest-900 focus:border-forest-700 focus:outline-none sm:flex-initial"
                 }
               >
                 {fields.map((f) => (
@@ -692,130 +726,32 @@ export default function VoiceAssistantSection({
                 onClick={onToggleFullScreen}
                 className={
                   isFullScreen
-                    ? "rounded-xl border border-white/20 bg-forest-800 px-3.5 py-1.5 text-xs font-bold text-warm-50 transition hover:bg-forest-700"
-                    : "rounded-xl border border-warm-300 bg-warm-50 px-3.5 py-1.5 text-xs font-semibold text-forest-900 transition hover:bg-warm-100"
+                    ? "min-h-[44px] rounded-xl border border-white/20 bg-forest-800 px-3.5 py-2 text-xs font-bold text-warm-50 transition hover:bg-forest-700"
+                    : "min-h-[44px] rounded-xl border border-warm-300 bg-warm-50 px-3.5 py-2 text-xs font-semibold text-forest-900 transition hover:bg-warm-100"
                 }
               >
-                {isFullScreen ? "Exit Full Screen" : "Full Screen"}
+                {isFullScreen ? copy.fullScreenExit : copy.fullScreenEnter}
               </button>
             )}
           </div>
         </div>
       </header>
 
-      {/* Main Centered Full-Height Workspace */}
+      {/* Main Centered Workspace */}
       <div
         className={
           isFullScreen
-            ? "mx-auto flex w-full max-w-5xl flex-1 flex-col justify-between gap-5 px-4 py-5 sm:px-8 sm:py-6"
-            : "mt-5 space-y-5"
+            ? "mx-auto flex w-full max-w-5xl flex-1 flex-col justify-between gap-4 px-4 py-4 sm:px-8 sm:py-6"
+            : "mt-4 space-y-4"
         }
       >
-        {/* Compact Status & Hinglish Locale Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-semibold ${
-                assistantStatus?.active_llm.available
-                  ? isFullScreen
-                    ? "border border-limeaccent-400/35 bg-forest-800/80 text-limeaccent-400"
-                    : "border border-sage-300 bg-sage-100 text-forest-900"
-                  : "border border-amber-400/40 bg-amber-100 text-amber-950"
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  assistantStatus?.active_llm.available
-                    ? "bg-limeaccent-400"
-                    : "bg-amber-600"
-                }`}
-              />
-              {assistantStatus
-                ? assistantStatus.active_llm.available
-                  ? "Assistant Ready"
-                  : "Assistant Offline"
-                : statusError
-                  ? "Status Unavailable"
-                  : "Checking Assistant..."}
-            </span>
-
-            <span
-              className={
-                isFullScreen
-                  ? "rounded-full border border-white/15 bg-forest-900/70 px-3 py-1 text-sage-100"
-                  : "rounded-full border border-warm-200 bg-warm-100 px-3 py-1 text-forest-800"
-              }
-            >
-              {assistantStatus?.speech.gemini_transcribe_enabled
-                ? "Gemini 3.5 Transcribe Ready"
-                : assistantStatus?.speech.stt_enabled
-                  ? "Cloud Speech Ready"
-                  : sttSupported
-                    ? `Browser Mic (${activeRecognitionLocale})`
-                    : "Typing Mode (Browser Mic Unsupported)"}
-            </span>
-          </div>
-
-          {language === "Hinglish" && !assistantStatus?.speech.stt_enabled && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className={
-                  isFullScreen ? "text-[11px] text-sage-200" : "text-[11px] text-forest-700"
-                }
-              >
-                Hinglish locale:
-              </span>
-              <div
-                className={
-                  isFullScreen
-                    ? "inline-flex rounded-lg border border-white/15 bg-forest-900 p-0.5"
-                    : "inline-flex rounded-lg border border-warm-200 bg-warm-50 p-0.5"
-                }
-              >
-                <button
-                  type="button"
-                  disabled={flowState === "listening"}
-                  onClick={() => setHinglishLocale("hi-IN")}
-                  className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                    hinglishLocale === "hi-IN"
-                      ? isFullScreen
-                        ? "bg-limeaccent-400 text-forest-950"
-                        : "bg-forest-900 text-warm-50"
-                      : isFullScreen
-                        ? "text-sage-100"
-                        : "text-forest-800"
-                  }`}
-                >
-                  hi-IN (Hindi-mix)
-                </button>
-                <button
-                  type="button"
-                  disabled={flowState === "listening"}
-                  onClick={() => setHinglishLocale("en-IN")}
-                  className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                    hinglishLocale === "en-IN"
-                      ? isFullScreen
-                        ? "bg-limeaccent-400 text-forest-950"
-                        : "bg-forest-900 text-warm-50"
-                      : isFullScreen
-                        ? "text-sage-100"
-                        : "text-forest-800"
-                  }`}
-                >
-                  en-IN (English-mix)
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-
         {/* Central Prominent Microphone Stage */}
         <section
-          aria-label="Voice microphone controls"
+          aria-label={copy.micAriaStart}
           className={
             isFullScreen
-              ? "agri-hero-surface relative flex flex-1 flex-col items-center justify-center overflow-hidden rounded-3xl border border-forest-700/70 px-6 py-7 text-center"
-              : "agri-hero-surface relative flex flex-col items-center justify-center overflow-hidden rounded-2xl border border-forest-700/60 px-6 py-8 text-center text-warm-50"
+              ? "agri-hero-surface relative flex flex-1 flex-col items-center justify-center overflow-hidden rounded-3xl border border-forest-700/70 px-4 py-6 text-center sm:px-6 sm:py-7"
+              : "agri-hero-surface relative flex flex-col items-center justify-center overflow-hidden rounded-2xl border border-forest-700/60 px-4 py-6 text-center text-warm-50 sm:px-6 sm:py-7"
           }
         >
           {/* Subtle Topographic Glow */}
@@ -840,7 +776,7 @@ export default function VoiceAssistantSection({
           </svg>
 
           {/* Central Microphone Orb with Audio-Reactive Rings ONLY while listening */}
-          <div className="relative z-10 flex h-32 w-32 items-center justify-center sm:h-36 sm:w-36">
+          <div className="relative z-10 flex h-28 w-28 items-center justify-center sm:h-32 sm:w-32">
             {flowState === "listening" && (
               <>
                 <span
@@ -856,23 +792,19 @@ export default function VoiceAssistantSection({
 
             <button
               type="button"
-              disabled={
-                !activeFarmer ||
-                flowState === "processing" ||
-                flowState === "transcribing"
-              }
+              disabled={!activeFarmer || isBusyMicFlow}
               onClick={
                 flowState === "listening" ? stopListening : startListening
               }
               aria-label={
                 flowState === "listening"
-                  ? "Stop listening"
-                  : "Tap the microphone to ask AgriWise"
+                  ? copy.micAriaStop
+                  : copy.micAriaStart
               }
               className={`relative z-10 flex h-24 w-24 items-center justify-center rounded-full shadow-2xl transition duration-200 focus:outline-none focus:ring-4 focus:ring-limeaccent-400/50 sm:h-28 sm:w-28 ${
                 flowState === "listening"
                   ? "scale-105 bg-red-500 text-white hover:bg-red-600"
-                  : flowState === "processing" || flowState === "transcribing"
+                  : isBusyMicFlow || ttsLoading
                     ? "bg-forest-700 text-limeaccent-400"
                     : "bg-gradient-to-br from-limeaccent-400 to-limeaccent-500 text-forest-950 hover:scale-105"
               } disabled:opacity-60`}
@@ -886,7 +818,7 @@ export default function VoiceAssistantSection({
                 >
                   <rect x="6" y="6" width="12" height="12" rx="2" />
                 </svg>
-              ) : flowState === "processing" || flowState === "transcribing" ? (
+              ) : isBusyMicFlow || ttsLoading ? (
                 <span className="h-8 w-8 animate-spin rounded-full border-[3px] border-limeaccent-400 border-t-transparent" />
               ) : (
                 <svg
@@ -938,7 +870,7 @@ export default function VoiceAssistantSection({
             </div>
           )}
 
-          {/* Clear Voice State Labels */}
+          {/* Clear Localized Voice State Labels */}
           <div className="relative z-10 mt-3 max-w-lg space-y-1">
             <h3 className="text-xl font-bold tracking-tight text-warm-50 sm:text-2xl">
               {voiceStageHeadline}
@@ -948,63 +880,64 @@ export default function VoiceAssistantSection({
             </p>
           </div>
 
-          {/* Working Stop / Retry / Playback Controls */}
-          <div className="relative z-10 mt-4 flex flex-wrap items-center justify-center gap-2.5">
-            {flowState === "listening" ? (
-              <button
-                type="button"
-                onClick={stopListening}
-                className="rounded-xl bg-red-500 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-red-600"
-              >
-                Stop Listening
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleRetryMic}
-                disabled={!activeFarmer || flowState === "processing"}
-                className="rounded-xl border border-limeaccent-400/40 bg-forest-950/60 px-4 py-2 text-xs font-semibold text-limeaccent-400 transition hover:bg-forest-800 disabled:opacity-50"
-              >
-                {transcript || flowState === "error" ? "Retry Mic" : "Start Mic"}
-              </button>
-            )}
+          {/* Contextual Stop / Error Retry / Manual Ask Controls */}
+          {(flowState === "listening" ||
+            flowState === "error" ||
+            showTranscriptReady) && (
+            <div className="relative z-10 mt-4 flex flex-wrap items-center justify-center gap-2.5">
+              {flowState === "listening" && (
+                <button
+                  type="button"
+                  onClick={stopListening}
+                  className="min-h-[44px] rounded-xl bg-red-500 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-red-600"
+                >
+                  {copy.stopListeningButton}
+                </button>
+              )}
 
-            {isSpeaking && (
-              <button
-                type="button"
-                onClick={stopSpeaking}
-                className="rounded-xl border border-white/20 bg-forest-800 px-4 py-2 text-xs font-semibold text-warm-50 transition hover:bg-forest-700"
-              >
-                Stop Speech
-              </button>
-            )}
+              {flowState === "error" && (
+                <button
+                  type="button"
+                  onClick={handleRetryMic}
+                  disabled={!activeFarmer || isBusyMicFlow}
+                  className="min-h-[44px] rounded-xl border border-limeaccent-400/50 bg-forest-950/70 px-5 py-2.5 text-sm font-semibold text-limeaccent-400 transition hover:bg-forest-800 disabled:opacity-50"
+                >
+                  {copy.retryMicButton}
+                </button>
+              )}
 
-            {isFullScreen && onToggleFullScreen && (
-              <button
-                type="button"
-                onClick={onToggleFullScreen}
-                className="rounded-xl border border-white/15 bg-forest-950/40 px-4 py-2 text-xs font-medium text-sage-100 transition hover:bg-forest-800"
-              >
-                Exit Full Screen
-              </button>
-            )}
-          </div>
+              {showTranscriptReady && (
+                <button
+                  type="button"
+                  disabled={
+                    !activeFarmer ||
+                    isBusyMicFlow ||
+                    !displayedTranscript.trim()
+                  }
+                  onClick={() => void handleSubmitQuestion()}
+                  className="min-h-[44px] rounded-xl bg-limeaccent-400 px-5 py-2.5 text-sm font-bold text-forest-950 shadow-md transition hover:bg-limeaccent-500 disabled:opacity-50"
+                >
+                  {copy.askButton}
+                </button>
+              )}
+            </div>
+          )}
         </section>
 
-        {/* Transcript & Response Split Area (Fits cleanly on Desktop & Mobile) */}
-        <div className="grid gap-5 lg:grid-cols-12">
+        {/* Transcript & Response Split Area */}
+        <div className="grid gap-4 lg:grid-cols-12">
           {/* Editable Transcript Panel */}
           <form
             onSubmit={handleSubmitQuestion}
-            className="agri-surface-ivory flex flex-col justify-between gap-3 rounded-2xl p-5 text-forest-900 lg:col-span-6"
+            className="agri-surface-ivory flex min-w-0 flex-col justify-between gap-3 rounded-2xl p-4 text-forest-900 sm:p-5 lg:col-span-6"
           >
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="voice-transcript"
-                  className="text-xs font-bold uppercase tracking-wider text-forest-800"
+                  className="text-xs font-bold tracking-wide text-forest-800"
                 >
-                  Your Question (Editable Transcript)
+                  {copy.questionLabel}
                 </label>
                 {transcript && flowState !== "listening" && (
                   <button
@@ -1012,121 +945,146 @@ export default function VoiceAssistantSection({
                     onClick={() => {
                       setTranscript("");
                       setErrorMessage(null);
+                      setTranscriptReady(false);
+                      wasSamplePrefilledRef.current = false;
                     }}
-                    className="text-[11px] font-semibold text-forest-700 hover:text-forest-950"
+                    className="min-h-[36px] rounded-lg px-2.5 py-1 text-xs font-semibold text-forest-700 hover:bg-warm-100 hover:text-forest-950"
                   >
-                    Clear
+                    {copy.clearButton}
                   </button>
                 )}
               </div>
 
               <textarea
                 id="voice-transcript"
-                rows={3}
+                rows={2}
                 readOnly={flowState === "listening"}
                 value={displayedTranscript}
-                onChange={(e) => setTranscript(e.target.value)}
-                placeholder={`Speak with the microphone or type your question in ${language}...`}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setTranscript(val);
+                  wasSamplePrefilledRef.current = false;
+                  if (!val.trim()) {
+                    setTranscriptReady(false);
+                  }
+                }}
+                placeholder={copy.questionPlaceholder}
                 className="w-full rounded-xl border border-warm-300 bg-warm-50 px-3.5 py-2.5 text-sm text-forest-950 focus:border-forest-700 focus:outline-none"
               />
 
               {flowState === "listening" && liveSessionInterim && (
-                <p className="text-[11px] text-forest-700">
-                  Hearing: <span className="italic">{liveSessionInterim}</span>
+                <p className="text-xs text-forest-700">
+                  {copy.hearingLabel}{" "}
+                  <span className="italic">{liveSessionInterim}</span>
                 </p>
               )}
 
               {!sttSupported && (
-                <p className="rounded-lg border border-warm-300 bg-warm-100 px-3 py-2 text-[11px] text-forest-800">
-                  Browser speech-to-text is unavailable here. Type or edit your
-                  question above and submit.
+                <p className="rounded-lg border border-warm-300 bg-warm-100 px-3 py-2 text-xs text-forest-800">
+                  {copy.typingModeNotice}
                 </p>
               )}
 
-              {/* Quick Sample Question Chips */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                {SAMPLE_QUESTIONS.map((sample) => (
-                  <button
-                    key={sample.text}
-                    type="button"
-                    disabled={flowState === "listening"}
-                    onClick={() => {
-                      setTranscript(sample.text);
-                      setErrorMessage(null);
-                    }}
-                    className="rounded-full border border-warm-300 bg-warm-50 px-2.5 py-1 text-[11px] font-medium text-forest-900 transition hover:bg-limeaccent-100 disabled:opacity-50"
-                  >
-                    {sample.text}
-                  </button>
-                ))}
+              {/* Quick One-Tap Sample Questions */}
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-forest-700">
+                  {copy.sampleHeading}
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {copy.sampleQuestions.map((sampleText) => (
+                    <button
+                      key={sampleText}
+                      type="button"
+                      disabled={
+                        !activeFarmer ||
+                        flowState === "listening" ||
+                        isBusyMicFlow
+                      }
+                      onClick={() => {
+                        setTranscript(sampleText);
+                        setErrorMessage(null);
+                        void submitQuestionText(sampleText);
+                      }}
+                      className="min-h-[44px] rounded-full border border-warm-300 bg-warm-50 px-3.5 py-2 text-left text-xs font-medium text-forest-900 transition hover:bg-limeaccent-100 disabled:opacity-50"
+                    >
+                      {sampleText}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-warm-200/80 pt-3">
-              <label className="flex items-center gap-2 text-[11px] text-forest-800">
+              <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 text-xs text-forest-800">
                 <input
                   type="checkbox"
                   checked={saveConsent}
                   onChange={(e) => setSaveConsent(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-forest-700 text-forest-900"
+                  className="h-4 w-4 rounded border-forest-700 text-forest-900"
                 />
-                <span>Save question text (optional)</span>
+                <span>{copy.saveConsentLabel}</span>
               </label>
 
               <button
                 type="submit"
                 disabled={
                   !activeFarmer ||
-                  flowState === "processing" ||
+                  isBusyMicFlow ||
                   !displayedTranscript.trim()
                 }
-                className="rounded-xl bg-forest-900 px-5 py-2 text-xs font-bold text-warm-50 shadow-sm transition hover:bg-forest-800 disabled:opacity-50"
+                className="min-h-[44px] rounded-xl bg-forest-900 px-5 py-2.5 text-sm font-bold text-warm-50 shadow-sm transition hover:bg-forest-800 disabled:opacity-50"
               >
-                {flowState === "processing" ? "Understanding..." : "Ask AgriWise"}
+                {isBusyMicFlow ? copy.askingButton : copy.askButton}
               </button>
             </div>
           </form>
 
           {/* Response / Error / Empty Panel */}
-          <div className="agri-surface-sage flex flex-col justify-between rounded-2xl p-5 text-forest-900 lg:col-span-6">
+          <div
+            ref={responsePanelRef}
+            className="agri-surface-sage flex min-w-0 flex-col justify-between rounded-2xl p-4 text-forest-900 sm:p-5 lg:col-span-6"
+          >
             {errorMessage && (
-              <div className="rounded-xl border border-red-300 bg-red-50 p-4 text-xs text-red-900">
-                <p className="font-bold">Could Not Complete Voice Step</p>
+              <div className="rounded-xl border border-red-300 bg-red-50 p-4 text-xs text-red-900 sm:text-sm">
+                <p className="font-bold">{copy.errorTitle}</p>
                 <p className="mt-1">{errorMessage}</p>
               </div>
             )}
 
             {unavailableInfo && (
               <div className="space-y-3">
-                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
-                  <p className="font-bold">
-                    Assistant Service Unavailable — No Answer Generated
-                  </p>
-                  <p className="mt-1">
-                    The AI assistant is offline right now. Your saved field
-                    summary below is still available.
-                  </p>
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 sm:text-sm">
+                  <p className="font-bold">{copy.offlineTitle}</p>
+                  <p className="mt-1">{copy.offlineBody}</p>
                 </div>
 
                 {unavailableInfo.context && (
                   <div className="agri-earth-inset rounded-xl p-3.5 text-xs text-forest-900">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold">
-                        {unavailableInfo.context.field_name ?? "No field"}
+                        {unavailableInfo.context.field_name ??
+                          copy.noFieldLabel}
                       </span>
                       <span className="rounded-full bg-limeaccent-400 px-2 py-0.5 text-[10px] font-bold text-forest-950">
                         {unavailableInfo.context.is_demo_data
-                          ? "DEMO DATA"
-                          : unavailableInfo.context.data_mode.toUpperCase()}
+                          ? copy.demoDataBadge
+                          : copy.realDataBadge}
                       </span>
                     </div>
                     {unavailableInfo.context.latest_observation && (
                       <p className="mt-1.5 text-forest-800">
-                        Latest ({unavailableInfo.context.latest_observation.observation_date}):{" "}
-                        Average NDVI{" "}
-                        {unavailableInfo.context.latest_observation.ndvi_avg !== null
-                          ? unavailableInfo.context.latest_observation.ndvi_avg.toFixed(2)
-                          : "Unavailable"}
+                        {copy.latestLabel} (
+                        {
+                          unavailableInfo.context.latest_observation
+                            .observation_date
+                        }
+                        ): NDVI{" "}
+                        {unavailableInfo.context.latest_observation.ndvi_avg !==
+                        null
+                          ? unavailableInfo.context.latest_observation.ndvi_avg.toFixed(
+                              2
+                            )
+                          : copy.unavailableLabel}
                       </p>
                     )}
                   </div>
@@ -1139,8 +1097,8 @@ export default function VoiceAssistantSection({
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-bold uppercase tracking-wider text-forest-950">
-                        AgriWise Answer ({response.language})
+                      <span className="text-xs font-bold tracking-wide text-forest-950 sm:text-sm">
+                        {copy.answerHeading}
                       </span>
                       <span
                         className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
@@ -1150,73 +1108,128 @@ export default function VoiceAssistantSection({
                         }`}
                       >
                         {response.grounded_context.is_demo_data
-                          ? "DEMO DATA"
-                          : `${response.grounded_context.data_mode} data`}
+                          ? copy.demoDataBadge
+                          : copy.realDataBadge}
                       </span>
                     </div>
 
                     {ttsSupported && (
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
+                          disabled={ttsLoading}
                           onClick={() =>
                             speakText(response.answer, response.language)
                           }
-                          className="rounded-lg bg-forest-900 px-3 py-1 text-xs font-semibold text-warm-50 hover:bg-forest-800"
+                          className="min-h-[44px] rounded-xl bg-forest-900 px-4 py-2 text-sm font-semibold text-warm-50 transition hover:bg-forest-800 disabled:opacity-60"
                         >
-                          {isSpeaking ? "Replay" : "Speak"}
+                          {ttsLoading
+                            ? copy.preparingAudioButton
+                            : hasPlayedAudio
+                              ? copy.replayButton
+                              : copy.listenButton}
                         </button>
-                        <button
-                          type="button"
-                          disabled={!isSpeaking}
-                          onClick={stopSpeaking}
-                          className="rounded-lg border border-sage-300 bg-warm-50 px-3 py-1 text-xs font-semibold text-forest-900 hover:bg-warm-100 disabled:opacity-50"
-                        >
-                          Stop
-                        </button>
+                        {(isSpeaking || ttsLoading) && (
+                          <button
+                            type="button"
+                            onClick={stopSpeaking}
+                            className="min-h-[44px] rounded-xl border border-sage-300 bg-warm-50 px-4 py-2 text-sm font-semibold text-forest-900 transition hover:bg-warm-100"
+                          >
+                            {copy.stopAudioButton}
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
+                  {ttsError && (
+                    <p className="mt-1.5 text-xs text-red-700">{ttsError}</p>
+                  )}
 
                   <div className="agri-earth-inset rounded-xl p-4">
-                    <p className="whitespace-pre-line text-sm leading-relaxed text-forest-950">
-                      {response.answer}
+                    <p className="whitespace-pre-line break-words text-sm leading-relaxed text-forest-950 sm:text-base">
+                      {cleanMarkdownMarkers(response.answer)}
                     </p>
                   </div>
                 </div>
 
-                <div className="space-y-1.5 text-[11px] text-forest-800">
-                  {response.grounded_context.latest_observation && (
-                    <p>
-                      <strong>Observation Used:</strong>{" "}
-                      {response.grounded_context.field_name} ·{" "}
-                      {
-                        response.grounded_context.latest_observation
-                          .observation_date
-                      }{" "}
-                      · NDVI{" "}
-                      {response.grounded_context.latest_observation.ndvi_avg !==
-                      null
-                        ? response.grounded_context.latest_observation.ndvi_avg.toFixed(
-                            2
-                          )
-                        : "Unavailable"}
-                    </p>
+                {response.grounded_context.is_demo_data && (
+                  <div className="rounded-lg border border-limeaccent-500/50 bg-limeaccent-100/60 px-3 py-2 text-xs font-medium text-forest-950">
+                    {copy.demoDataNotice}
+                  </div>
+                )}
+
+                <div className="space-y-2 text-xs text-forest-800">
+                  <button
+                    type="button"
+                    aria-expanded={showTechnicalDetails}
+                    onClick={() => setShowTechnicalDetails((prev) => !prev)}
+                    className="min-h-[44px] rounded-xl border border-warm-300 bg-white px-3.5 py-2 text-xs font-semibold text-forest-900 hover:bg-warm-100"
+                  >
+                    {showTechnicalDetails
+                      ? copy.hideTechnicalDetails
+                      : copy.showTechnicalDetails}
+                  </button>
+
+                  {showTechnicalDetails && (
+                    <div className="space-y-1 rounded-xl border border-warm-200 bg-warm-50 p-3 text-xs text-forest-900">
+                      <p>
+                        <strong>Field:</strong>{" "}
+                        {response.grounded_context.field_name ?? "None"} ·{" "}
+                        <strong>Data Mode:</strong>{" "}
+                        {response.grounded_context.data_mode.toUpperCase()}
+                      </p>
+                      {response.grounded_context.latest_observation && (
+                        <>
+                          <p>
+                            <strong>Observation Date:</strong>{" "}
+                            {
+                              response.grounded_context.latest_observation
+                                .observation_date
+                            }{" "}
+                            · <strong>NDVI:</strong>{" "}
+                            {response.grounded_context.latest_observation
+                              .ndvi_avg !== null
+                              ? response.grounded_context.latest_observation.ndvi_avg.toFixed(
+                                  4
+                                )
+                              : "Unavailable"}
+                          </p>
+                          <p>
+                            <strong>Source:</strong>{" "}
+                            {
+                              response.grounded_context.latest_observation
+                                .source
+                            }
+                            {response.grounded_context.latest_observation
+                              .cloud_cover_pct !== null && (
+                              <>
+                                {" "}
+                                · <strong>Cloud Cover:</strong>{" "}
+                                {response.grounded_context.latest_observation.cloud_cover_pct.toFixed(
+                                  2
+                                )}
+                                %
+                              </>
+                            )}
+                          </p>
+                        </>
+                      )}
+                    </div>
                   )}
+
                   <p>
-                    <strong>Note:</strong> {response.safety_disclaimer}
+                    <strong>{copy.noteLabel}</strong>{" "}
+                    {response.safety_disclaimer}
                   </p>
                 </div>
               </div>
             ) : !errorMessage && !unavailableInfo ? (
               <div className="flex h-full flex-col items-center justify-center py-6 text-center">
                 <p className="text-sm font-bold text-forest-950">
-                  AgriWise Response Panel
+                  {copy.emptyPanelTitle}
                 </p>
                 <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-sage-700">
-                  Tap the microphone, review your question, and submit to hear
-                  and read a response based on your field&apos;s stored
-                  observations.
+                  {copy.emptyPanelBody}
                 </p>
               </div>
             ) : null}

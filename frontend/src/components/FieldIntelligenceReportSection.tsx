@@ -11,7 +11,8 @@ import {
   buildFarmerFriendlyExplanation,
   type GreennessTrendCategory,
 } from "@/lib/fieldReportExplanation";
-import { getSpeechSynthesisLocale } from "@/lib/speechRecognition";
+import { getFieldHealthCopy } from "@/lib/fieldHealthLocalization";
+import { VoicePlaybackController } from "@/lib/voicePlayback";
 
 interface FieldIntelligenceReportSectionProps {
   activeFarmer: FarmerProfile | null;
@@ -34,26 +35,22 @@ export default function FieldIntelligenceReportSection({
   const [error, setError] = useState<string | null>(null);
   const [showTechnicalDetails, setShowTechnicalDetails] =
     useState<boolean>(false);
-  const [ttsSupported, setTtsSupported] = useState<boolean>(false);
+  const [ttsLoading, setTtsLoading] = useState<boolean>(false);
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
+  const [ttsError, setTtsError] = useState<string | null>(null);
+  const [playbackController] = useState(() => new VoicePlaybackController());
 
   useEffect(() => {
-    setTtsSupported(
-      typeof window !== "undefined" && "speechSynthesis" in window
-    );
     return () => {
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
-      }
+      playbackController.stop();
     };
-  }, []);
+  }, [playbackController]);
 
   const stopSpeaking = useCallback(() => {
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
+    playbackController.stop();
+    setTtsLoading(false);
     setIsSpeaking(false);
-  }, []);
+  }, [playbackController]);
 
   const loadReport = useCallback(async () => {
     stopSpeaking();
@@ -86,32 +83,43 @@ export default function FieldIntelligenceReportSection({
     loadReport();
   }, [loadReport]);
 
+  const language = activeFarmer?.preferred_language ?? "Hinglish";
+  const copy = getFieldHealthCopy(language);
+  const selectedFieldLabel = selectedField
+    ? `${selectedField.name} (${selectedField.crop_name})`
+    : null;
+
   function handleSpeakExplanation(voiceText: string) {
-    if (!ttsSupported || !voiceText.trim()) return;
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(voiceText);
-    const targetLang = getSpeechSynthesisLocale("Hindi");
-    utterance.lang = targetLang;
-    const voices = window.speechSynthesis.getVoices();
-    const matchingVoice = voices.find((v) =>
-      v.lang.toLowerCase().startsWith("hi")
-    );
-    if (matchingVoice) {
-      utterance.voice = matchingVoice;
-    }
-    utterance.onstart = () => setIsSpeaking(true);
-    utterance.onend = () => setIsSpeaking(false);
-    utterance.onerror = () => setIsSpeaking(false);
-    window.speechSynthesis.speak(utterance);
+    if (!voiceText.trim()) return;
+    setTtsError(null);
+    void playbackController.play(voiceText, language, {
+      onLoading: () => {
+        setTtsLoading(true);
+        setIsSpeaking(false);
+      },
+      onStart: () => {
+        setTtsLoading(false);
+        setIsSpeaking(true);
+      },
+      onEnd: () => {
+        setTtsLoading(false);
+        setIsSpeaking(false);
+      },
+      onError: (msg) => {
+        setTtsLoading(false);
+        setIsSpeaking(false);
+        setTtsError(msg);
+      },
+    });
   }
 
   const badgeLabel = !report
     ? null
     : report.data_mode === "real"
-      ? "REAL SATELLITE DATA"
+      ? copy.realBadge
       : report.data_mode === "demo"
-        ? "DEMO DATA"
-        : "UNAVAILABLE";
+        ? copy.demoBadge
+        : copy.unavailableBadge;
 
   const badgeClass = !report
     ? ""
@@ -121,18 +129,20 @@ export default function FieldIntelligenceReportSection({
         ? "bg-limeaccent-400 text-forest-950"
         : "bg-warm-200 text-forest-900";
 
-  const explanation = report ? buildFarmerFriendlyExplanation(report) : null;
+  const explanation = report
+    ? buildFarmerFriendlyExplanation(report, language)
+    : null;
 
   return (
     <section
       id="field-intelligence-report"
-      className="agri-surface-ivory rounded-3xl p-5 sm:p-7"
+      className="agri-surface-ivory overflow-x-hidden rounded-3xl p-4 sm:p-7"
     >
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-warm-100 pb-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-lg font-bold text-forest-950">
-              आपके खेत का हाल
+              {copy.summaryTitle}
             </h2>
             {badgeLabel && (
               <span
@@ -143,9 +153,7 @@ export default function FieldIntelligenceReportSection({
             )}
           </div>
           <p className="mt-0.5 text-sm text-forest-800">
-            {selectedField
-              ? `${selectedField.name} (${selectedField.crop_name}) — सैटेलाइट जानकारी का आसान सारांश`
-              : "अपने खेत की सैटेलाइट जानकारी देखने के लिए खेत चुनें।"}
+            {copy.summarySubtitle(selectedFieldLabel)}
           </p>
         </div>
 
@@ -153,29 +161,29 @@ export default function FieldIntelligenceReportSection({
           type="button"
           disabled={!selectedField || loading}
           onClick={loadReport}
-          className="rounded-xl border border-warm-200 bg-warm-50 px-4 py-2 text-xs font-semibold text-forest-900 hover:bg-warm-100 disabled:opacity-50"
+          className="min-h-[44px] rounded-xl border border-warm-200 bg-warm-50 px-4 py-2 text-xs font-semibold text-forest-900 hover:bg-warm-100 disabled:opacity-50"
         >
-          {loading ? "ताज़ा हो रहा है..." : "जानकारी ताज़ा करें"}
+          {loading ? copy.refreshingButton : copy.refreshButton}
         </button>
       </div>
 
       {!selectedField ? (
         <div className="mt-5 rounded-2xl border border-dashed border-warm-200 bg-warm-50 p-6 text-center text-sm text-forest-800">
-          रिपोर्ट देखने के लिए कृपया अपना खेत चुनें या जोड़ें।
+          {copy.selectFieldPrompt}
         </div>
       ) : loading && !report ? (
         <div className="mt-5 rounded-2xl border border-warm-200 bg-warm-50 p-6 text-center text-sm text-forest-700">
-          आपके खेत की जानकारी लोड हो रही है...
+          {copy.loadingReport}
         </div>
       ) : error ? (
         <div className="mt-5 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
-          <p className="font-semibold">जानकारी लोड नहीं हो सकी</p>
+          <p className="font-semibold">{copy.reportErrorTitle}</p>
           <p className="mt-1 text-xs">{error}</p>
         </div>
       ) : report && explanation ? (
         <div className="mt-5 space-y-4">
           {/* Farmer-first summary + visual trend indicator */}
-          <div className="rounded-2xl border border-warm-200 bg-warm-50 p-5">
+          <div className="rounded-2xl border border-warm-200 bg-warm-50 p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span
                 className={`inline-flex items-center rounded-full border px-3.5 py-1 text-sm font-bold ${TREND_BADGE_STYLES[explanation.category]}`}
@@ -184,7 +192,7 @@ export default function FieldIntelligenceReportSection({
               </span>
               {report.latest_observation_date && (
                 <span className="text-xs font-medium text-forest-700">
-                  ताज़ा तस्वीर: {report.latest_observation_date}
+                  {copy.latestObservationPrefix} {report.latest_observation_date}
                 </span>
               )}
             </div>
@@ -195,7 +203,7 @@ export default function FieldIntelligenceReportSection({
 
             <div className="mt-4 rounded-xl border border-limeaccent-500/35 bg-limeaccent-100/50 p-4">
               <p className="text-xs font-bold uppercase tracking-wide text-forest-900">
-                किसान के लिए अगला कदम
+                {copy.nextStepHeading}
               </p>
               <p className="mt-1.5 text-sm leading-relaxed text-forest-950">
                 {explanation.nextStep}
@@ -203,35 +211,41 @@ export default function FieldIntelligenceReportSection({
             </div>
 
             <div className="mt-4 flex flex-wrap items-center gap-3">
-              {ttsSupported && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    isSpeaking
-                      ? stopSpeaking()
-                      : handleSpeakExplanation(explanation.voiceText)
-                  }
-                  className={`rounded-xl px-4 py-2.5 text-sm font-semibold shadow-sm transition ${
-                    isSpeaking
-                      ? "bg-red-600 text-white hover:bg-red-700"
-                      : "bg-forest-900 text-warm-50 hover:bg-forest-800"
-                  }`}
-                >
-                  {isSpeaking ? "आवाज़ बंद करें" : "आसान भाषा में सुनें"}
-                </button>
-              )}
+              <button
+                type="button"
+                disabled={ttsLoading}
+                onClick={() =>
+                  isSpeaking
+                    ? stopSpeaking()
+                    : handleSpeakExplanation(explanation.voiceText)
+                }
+                className={`min-h-[44px] rounded-xl px-4 py-2.5 text-sm font-semibold shadow-sm transition ${
+                  isSpeaking
+                    ? "bg-red-600 text-white hover:bg-red-700"
+                    : "bg-forest-900 text-warm-50 hover:bg-forest-800"
+                } disabled:opacity-60`}
+              >
+                {ttsLoading
+                  ? copy.preparingAudioButton
+                  : isSpeaking
+                    ? copy.stopAudioButton
+                    : copy.listenButton}
+              </button>
 
               <button
                 type="button"
                 aria-expanded={showTechnicalDetails}
                 onClick={() => setShowTechnicalDetails((prev) => !prev)}
-                className="rounded-xl border border-warm-300 bg-white px-4 py-2.5 text-xs font-semibold text-forest-900 hover:bg-warm-100"
+                className="min-h-[44px] rounded-xl border border-warm-300 bg-white px-4 py-2.5 text-xs font-semibold text-forest-900 hover:bg-warm-100"
               >
                 {showTechnicalDetails
-                  ? "तकनीकी जानकारी छुपाएं"
-                  : "तकनीकी जानकारी देखें"}
+                  ? copy.hideTechnicalDetails
+                  : copy.showTechnicalDetails}
               </button>
             </div>
+            {ttsError && (
+              <p className="mt-2 text-xs text-red-700">{ttsError}</p>
+            )}
           </div>
 
           {/* Expandable Technical Details */}
@@ -308,7 +322,7 @@ export default function FieldIntelligenceReportSection({
           )}
 
           <div className="rounded-lg border border-warm-200 bg-warm-100 px-4 py-3 text-xs text-forest-900">
-            <strong>ज़रूरी जानकारी:</strong> {report.safety_disclaimer}
+            <strong>{copy.importantNoteLabel}</strong> {copy.simpleSafetyNote}
           </div>
         </div>
       ) : null}
